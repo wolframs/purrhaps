@@ -1,0 +1,147 @@
+//! Structural annotations, checked only when the corresponding data is available.
+use crate::syntax::Type;
+use crate::{Fault, J, Res};
+
+fn fields(name: &str) -> Vec<(&'static str, &'static str)> {
+    match name {
+        "Human" => vec![("lastMessage", "String")],
+        "Message" => vec![("role", "String"), ("content", "String")],
+        "Prompt" => vec![("messages", "List")],
+        "DecisionInput" => vec![("question", "String"), ("options", "List"), ("context", "Json")],
+        "TokenUsage" => vec![("inputTokens", "Int"), ("outputTokens", "Int")],
+        "ModelResponse" => vec![
+            ("text", "String"),
+            ("finishReason", "String"),
+            ("usage", "TokenUsage"),
+        ],
+        "Pair" => vec![("first", "Json"), ("second", "Json")],
+        _ => Vec::new(),
+    }
+}
+
+pub fn record(name: &str) -> bool {
+    !fields(name).is_empty()
+}
+
+pub fn construct(name: &str, values: &[J]) -> Res<J> {
+    let keys = fields(name);
+    if values.len() != keys.len() {
+        return Err(Fault::ty(&format!("{name} expects {} arguments", keys.len())));
+    }
+    let mut m = std::collections::BTreeMap::new();
+    for (i, (key, _)) in keys.iter().enumerate() {
+        m.insert(key.to_string(), values[i].clone());
+    }
+    let data = J::Map(m);
+    check(&data, &Type::named(name))?;
+    Ok(data)
+}
+
+fn validate(t: &Type) -> Res<()> {
+    let arity = match t.name.as_str() {
+        "List" => 1,
+        "Pair" | "Map" => 2,
+        "" | "Any" | "Json" | "Int" | "Float" | "String" | "Bool" | "Unit" => 0,
+        name if record(name) => 0,
+        _ => return Err(Fault::ty(&format!("unknown type '{}'", t.name))),
+    };
+    if !t.args.is_empty() && t.args.len() != arity {
+        return Err(Fault::ty(&format!("invalid type arguments for {}", t.name)));
+    }
+    for a in &t.args {
+        validate(a)?;
+    }
+    if t.name == "Map" && !t.args.is_empty() && t.args[0].canonical() != "String" {
+        return Err(Fault::ty("Map keys must be String"));
+    }
+    Ok(())
+}
+
+pub fn check(v: &J, t: &Type) -> Res<()> {
+    validate(t)?;
+    shape(v, t, "value")
+}
+
+fn shape(v: &J, t: &Type, path: &str) -> Res<()> {
+    if t.nullable && *v == J::Null {
+        return Ok(());
+    }
+    match (t.name.as_str(), v) {
+        ("" | "Any" | "Json", _)
+        | ("Int", J::Int(_))
+        | ("Float", J::Float(_))
+        | ("String", J::Str(_))
+        | ("Bool", J::Bool(_))
+        | ("Unit", J::Null) => return Ok(()),
+        ("List", J::List(xs)) => {
+            if let Some(item) = t.args.first() {
+                for (i, x) in xs.iter().enumerate() {
+                    shape(x, item, &format!("{path}[{i}]"))?;
+                }
+            }
+            return Ok(());
+        }
+        ("Map", J::Map(m)) => {
+            if let Some(item) = t.args.get(1) {
+                for (key, x) in m.iter() {
+                    shape(x, item, &format!("{path}.{key}"))?;
+                }
+            }
+            return Ok(());
+        }
+        (name, J::Map(m)) if record(name) => {
+            let keys = fields(name);
+            if keys.len() == m.len() && keys.iter().all(|(k, _)| m.get(*k).is_some()) {
+                for (i, (k, kind)) in keys.iter().enumerate() {
+                    let mut field = Type::named(kind);
+                    if name == "Prompt" {
+                        field.args.push(Type::named("Message"));
+                    }
+                    if name == "Pair" && !t.args.is_empty() {
+                        field = t.args[i].clone();
+                    }
+                    shape(&v.field(k), &field, &format!("{path}.{k}"))?;
+                }
+                return invariant(v, name);
+            }
+        }
+        _ => (),
+    }
+    Err(Fault::ty(&format!("{path}: expected {}", t.canonical())))
+}
+
+fn invariant(v: &J, name: &str) -> Res<()> {
+    match name {
+        "Message"
+            if !matches!(
+                v.field("role").string()?,
+                "system" | "user" | "assistant" | "tool"
+            ) =>
+        {
+            Err(Fault::ty("role must be system, user, assistant or tool"))
+        }
+        "Prompt" if v.field("messages").list()?.is_empty() => {
+            Err(Fault::ty("messages must be nonempty"))
+        }
+        "TokenUsage" if v.field("inputTokens").int()? < 0 || v.field("outputTokens").int()? < 0 => {
+            Err(Fault::ty("token counts must be nonnegative"))
+        }
+        "DecisionInput" => {
+            if v.field("question").string()?.trim().is_empty() {
+                return Err(Fault::ty("question must be nonempty"));
+            }
+            let options = v.field("options");
+            let xs = options.list()?;
+            if xs.len() < 2 {
+                return Err(Fault::ty("at least two options required"));
+            }
+            for (i, x) in xs.iter().enumerate() {
+                if xs[..i].contains(x) {
+                    return Err(Fault::ty("options must be unique under strict equality"));
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}

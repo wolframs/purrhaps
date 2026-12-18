@@ -142,7 +142,11 @@ def _manifest_value(value):
 
 def transpile(source, destination, project=None):
     """Create a new Cargo project; never overwrite an existing destination."""
-    generated = RustEmitter().emit(source)
+    return write_project(RustEmitter().emit(source), destination, project)
+
+
+def write_project(generated, destination, project=None):
+    """Package Rust emitted by either frontend with the shared native runtime."""
     manifest_source = ('\n'.join(_manifest_value(key) + ' = ' + _manifest_value(value)
                                  for key, value in project.data.items()) + '\n'
                        if project is not None else None)

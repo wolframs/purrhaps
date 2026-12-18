@@ -1,0 +1,237 @@
+//! The concrete value domain. Objects have stable key order, including on the wire.
+use crate::{Fault, Res};
+use std::collections::BTreeMap;
+
+#[derive(Clone, PartialEq)]
+pub enum J {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    List(Vec<J>),
+    Map(BTreeMap<String, J>),
+}
+
+pub fn text(s: &str) -> J {
+    J::Str(s.to_string())
+}
+
+macro_rules! object {
+    ($($key:expr => $value:expr),+ $(,)?) => {{
+        let mut fields = std::collections::BTreeMap::new();
+        $(fields.insert($key.to_string(), $value);)+
+        J::Map(fields)
+    }};
+}
+
+impl J {
+    pub fn get(&self, key: &str) -> Option<&J> {
+        match self {
+            J::Map(m) => m.get(key),
+            _ => None,
+        }
+    }
+
+    pub fn field(&self, key: &str) -> J {
+        self.get(key).cloned().unwrap_or(J::Null)
+    }
+
+    pub fn string(&self) -> Res<&str> {
+        match self {
+            J::Str(s) => Ok(s),
+            _ => Err(Fault::ty("a String is required")),
+        }
+    }
+
+    pub fn int(&self) -> Res<i64> {
+        match self {
+            J::Int(n) => Ok(*n),
+            _ => Err(Fault::ty("an Int is required")),
+        }
+    }
+
+    pub fn number(&self) -> Res<f64> {
+        match self {
+            J::Int(n) => Ok(*n as f64),
+            J::Float(n) => Ok(*n),
+            _ => Err(Fault::ty("a number is required")),
+        }
+    }
+
+    pub fn list(&self) -> Res<&[J]> {
+        match self {
+            J::List(xs) => Ok(xs),
+            _ => Err(Fault::ty("a List is required")),
+        }
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            J::Str(s) => s.clone(),
+            _ => self.json(),
+        }
+    }
+
+    pub fn json(&self) -> String {
+        match self {
+            J::Null => "null".to_string(),
+            J::Bool(b) => b.to_string(),
+            J::Int(n) => n.to_string(),
+            J::Float(x) => format!("{x:?}"),
+            J::Str(s) => quote(s),
+            J::List(xs) => {
+                let items: Vec<String> = xs.iter().map(|x| x.json()).collect();
+                format!("[{}]", items.join(","))
+            }
+            J::Map(m) => {
+                let mut fields = Vec::new();
+                for (k, v) in m.iter() {
+                    fields.push(format!("{}:{}", quote(k), v.json()));
+                }
+                format!("{{{}}}", fields.join(","))
+            }
+        }
+    }
+}
+
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            _ if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn hex(chars: &[char], pos: &mut usize) -> Option<u32> {
+    let mut n = 0;
+    for _ in 0..4 {
+        n = n * 16 + chars.get(*pos)?.to_digit(16)?;
+        *pos += 1;
+    }
+    Some(n)
+}
+
+// Shared by Purrhaps literals and the adapter stream. Consume the opening quote too.
+pub fn read_string(chars: &[char], pos: &mut usize) -> Option<String> {
+    if chars.get(*pos) != Some(&'"') {
+        return None;
+    }
+    *pos += 1;
+    let mut s = String::new();
+    loop {
+        let c = *chars.get(*pos)?;
+        *pos += 1;
+        if c == '"' {
+            return Some(s);
+        }
+        if c < ' ' {
+            return None;
+        }
+        if c != '\\' {
+            s.push(c);
+            continue;
+        }
+        let escape = *chars.get(*pos)?;
+        *pos += 1;
+        s.push(match escape {
+            '"' | '\\' | '/' => escape,
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'b' => '\x08',
+            'f' => '\x0c',
+            'u' => {
+                let mut n = hex(chars, pos)?;
+                if (0xd800..=0xdbff).contains(&n) {
+                    if chars.get(*pos) != Some(&'\\') || chars.get(*pos + 1) != Some(&'u') {
+                        return None;
+                    }
+                    *pos += 2;
+                    let low = hex(chars, pos)?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return None;
+                    }
+                    n = 0x10000 + (n - 0xd800) * 1024 + (low - 0xdc00);
+                }
+                char::from_u32(n)?
+            }
+            _ => return None,
+        });
+    }
+}
+
+// The host sends compact JSON (no whitespace outside strings).
+pub fn packet(line: &str) -> Res<J> {
+    let chars: Vec<char> = line.trim_end().chars().collect();
+    let mut pos = 0;
+    let value = decode(&chars, &mut pos, 0);
+    value
+        .filter(|_| pos == chars.len())
+        .ok_or_else(|| Fault::new("OracleError", "invalid adapter packet"))
+}
+
+fn decode(chars: &[char], pos: &mut usize, depth: usize) -> Option<J> {
+    if depth > 128 {
+        return None;
+    }
+    let ch = *chars.get(*pos)?;
+    if ch == '"' {
+        return Some(J::Str(read_string(chars, pos)?));
+    }
+    if ch == '[' || ch == '{' {
+        let end = if ch == '[' { ']' } else { '}' };
+        let mut items = Vec::new();
+        let mut fields = BTreeMap::new();
+        *pos += 1;
+        if chars.get(*pos) != Some(&end) {
+            loop {
+                if ch == '[' {
+                    items.push(decode(chars, pos, depth + 1)?);
+                } else {
+                    let k = read_string(chars, pos)?;
+                    if chars.get(*pos) != Some(&':') {
+                        return None;
+                    }
+                    *pos += 1;
+                    fields.insert(k, decode(chars, pos, depth + 1)?);
+                }
+                if chars.get(*pos) != Some(&',') {
+                    break;
+                }
+                *pos += 1;
+            }
+        }
+        if chars.get(*pos) != Some(&end) {
+            return None;
+        }
+        *pos += 1;
+        return Some(if ch == '[' { J::List(items) } else { J::Map(fields) });
+    }
+    let start = *pos;
+    while *pos < chars.len() && !matches!(chars[*pos], ',' | ']' | '}') {
+        *pos += 1;
+    }
+    let token: String = chars[start..*pos].iter().copied().collect();
+    match token.as_str() {
+        "null" => Some(J::Null),
+        "false" => Some(J::Bool(false)),
+        "true" => Some(J::Bool(true)),
+        s if s.contains('.') || s.contains('e') || s.contains('E') => {
+            let n = s.parse::<f64>().ok()?;
+            if n.is_finite() { Some(J::Float(n)) } else { None }
+        }
+        s => Some(J::Int(s.parse::<i64>().ok()?)),
+    }
+}

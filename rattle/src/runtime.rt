@@ -1,0 +1,439 @@
+//! Lexical scopes outlive calls because a returned recipe can still use them.
+//! Reading scopes are separate. They determine both ownership and perhaps caches.
+use crate::oracle::Oracles;
+use crate::sample::Sample;
+use crate::stdlib::{self, Op};
+use crate::syntax::{Action, Body, Expr, Form, Id, Program, Stmt, Type};
+use crate::{Fault, J, Res, send, text, types};
+use std::rc::Rc;
+
+type Scope = usize;
+
+#[derive(Clone)]
+enum Value {
+    Ready(Rc<Sample>),
+    Lazy(usize),
+}
+
+impl Value {
+    fn plain(data: J) -> Self {
+        Self::Ready(Rc::new(Sample::plain(data)))
+    }
+}
+
+#[derive(Clone)]
+enum Binding<'a> {
+    Data(Value),
+    Function(&'a Action, Scope),
+}
+
+struct Env<'a> {
+    parent: Option<Scope>,
+    label: String,
+    names: Vec<(String, Binding<'a>)>,
+}
+
+#[derive(Clone)]
+enum Recipe {
+    Read(String, Scope, Id, Type, usize),
+    Assert(Value, Type),
+    Judge(bool, Value, Value, usize),
+    Apply(Op, Vec<Value>),
+}
+
+struct Lazy {
+    recipe: Recipe,
+    owner: Option<Scope>,
+    cache: Option<Vec<(Scope, Rc<Sample>)>>,
+}
+
+pub struct Runtime<'a> {
+    exprs: &'a [Expr],
+    envs: Vec<Env<'a>>,
+    lazy: Vec<Lazy>,
+    pub oracles: Oracles,
+    depth: usize,
+    host: bool,
+}
+
+impl<'a> Runtime<'a> {
+    pub fn new(program: &'a Program, config: J, host: bool) -> Res<Self> {
+        let this = Value::plain(object!("self" => text("purrhaps")));
+        let module = Env {
+            parent: None,
+            label: "module".to_string(),
+            names: vec![("this".to_string(), Binding::Data(this))],
+        };
+        Ok(Self {
+            exprs: &program.exprs,
+            envs: vec![module],
+            lazy: Vec::new(),
+            oracles: Oracles::new(config)?,
+            depth: 0,
+            host,
+        })
+    }
+
+    pub fn run(&mut self, body: &'a Body) -> Res<()> {
+        if self.block(body, 0)?.is_some() {
+            return Err(Fault::new(
+                "PurrhapsError",
+                "return is only valid inside a function",
+            ));
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self) -> Res<()> {
+        if self.depth >= 96 {
+            return Err(Fault::new(
+                "PurrhapsError",
+                "the cat chased its own tail: recursion limit exceeded",
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn child(&mut self, parent: Scope, name: &str) -> Scope {
+        let id = self.envs.len();
+        self.envs.push(Env {
+            parent: Some(parent),
+            label: format!("{name}#{id}"),
+            names: Vec::new(),
+        });
+        id
+    }
+
+    fn define(&mut self, scope: Scope, name: &str, value: Binding<'a>) -> Res<()> {
+        let names = &mut self.envs[scope].names;
+        if names.iter().any(|(k, _)| k == name) {
+            return Err(Fault::new(
+                "NameError",
+                &format!("'{name}' is already declared in this scope"),
+            ));
+        }
+        names.push((name.to_string(), value));
+        Ok(())
+    }
+
+    fn lookup(&self, scope: Scope, name: &str) -> Res<Binding<'a>> {
+        let mut current = Some(scope);
+        while let Some(i) = current {
+            for (key, binding) in &self.envs[i].names {
+                if key == name {
+                    return Ok(binding.clone());
+                }
+            }
+            current = self.envs[i].parent;
+        }
+        Err(Fault::new("NameError", &format!("unknown name '{name}'")))
+    }
+
+    fn defer(&mut self, recipe: Recipe, cached: bool) -> Value {
+        let id = self.lazy.len();
+        self.lazy.push(Lazy {
+            recipe,
+            owner: None,
+            cache: if cached { Some(Vec::new()) } else { None },
+        });
+        Value::Lazy(id)
+    }
+
+    fn typed(&mut self, value: Value, typ: &Type) -> Res<Value> {
+        if let Value::Ready(s) = &value {
+            types::check(&s.data, typ)?;
+            Ok(value)
+        } else {
+            Ok(self.defer(Recipe::Assert(value, typ.clone()), false))
+        }
+    }
+
+    fn force(&mut self, value: &Value, reader: Scope) -> Res<Rc<Sample>> {
+        let id = match value {
+            Value::Ready(s) => return Ok(s.clone()),
+            Value::Lazy(id) => *id,
+        };
+        let lazy = &mut self.lazy[id];
+        lazy.owner = Some(reader);
+        if let Some(cache) = &lazy.cache {
+            for (scope, s) in cache {
+                if *scope == reader {
+                    return Ok(s.clone());
+                }
+            }
+        }
+        let recipe = lazy.recipe.clone();
+        self.enter()?;
+        let answer = self.materialize(recipe, reader);
+        self.depth -= 1;
+        let s = answer?;
+        if let Some(cache) = &mut self.lazy[id].cache {
+            cache.push((reader, s.clone()));
+        }
+        Ok(s)
+    }
+
+    fn materialize(&mut self, recipe: Recipe, reader: Scope) -> Res<Rc<Sample>> {
+        match recipe {
+            Recipe::Assert(value, typ) => {
+                let s = self.force(&value, reader)?;
+                types::check(&s.data, &typ)?;
+                Ok(s)
+            }
+            Recipe::Read(mode, lexical, id, typ, line) => {
+                let value = self.eval(id, lexical)?;
+                let seed = self.force(&value, reader)?;
+                Ok(Rc::new(self.oracles.read(&mode, &seed, &typ, line)?))
+            }
+            Recipe::Judge(difference, left, right, line) => {
+                let a = self.force(&left, reader)?;
+                let b = self.force(&right, reader)?;
+                Ok(Rc::new(self.oracles.judge(difference, &a, &b, line)?))
+            }
+            Recipe::Apply(op, values) => {
+                let mut samples = Vec::new();
+                let mut data = Vec::new();
+                for v in values {
+                    let s = self.force(&v, reader)?;
+                    data.push(s.data.clone());
+                    samples.push(s);
+                }
+                let output = stdlib::apply(&op, &data)?;
+                let inputs: Vec<&Sample> = samples.iter().map(|s| s.as_ref()).collect();
+                Ok(Rc::new(Sample::derived(output, &inputs, None)))
+            }
+        }
+    }
+
+    fn lift(&mut self, op: Op, values: Vec<Value>) -> Res<Value> {
+        let deferred = values.iter().any(|v| matches!(v, Value::Lazy(_)));
+        let recipe = Recipe::Apply(op, values);
+        if deferred {
+            Ok(self.defer(recipe, false))
+        } else {
+            Ok(Value::Ready(self.materialize(recipe, 0)?))
+        }
+    }
+
+    fn block(&mut self, body: &'a Body, scope: Scope) -> Res<Option<Value>> {
+        for stmt in body {
+            let flow = self.statement(stmt, scope).map_err(|e| e.at(stmt.line))?;
+            if flow.is_some() {
+                return Ok(flow);
+            }
+        }
+        Ok(None)
+    }
+
+    fn statement(&mut self, stmt: &'a Stmt, scope: Scope) -> Res<Option<Value>> {
+        match &stmt.action {
+            Action::Declare(mode, name, typ, id) => {
+                let v = if mode == "val" {
+                    let value = self.eval(*id, scope)?;
+                    self.typed(value, typ)?
+                } else {
+                    self.defer(
+                        Recipe::Read(mode.clone(), scope, *id, typ.clone(), stmt.line),
+                        mode == "perhaps",
+                    )
+                };
+                self.define(scope, name, Binding::Data(v))?;
+            }
+            Action::Function(name, params, _, _) => {
+                for (i, (key, _)) in params.iter().enumerate() {
+                    if params[..i].iter().any(|(other, _)| key == other) {
+                        return Err(Fault::new("NameError", "duplicate function parameter"));
+                    }
+                }
+                self.define(scope, name, Binding::Function(&stmt.action, scope))?;
+            }
+            Action::Eval(id) => {
+                self.eval(*id, scope)?;
+            }
+            Action::Return(id) => return Ok(Some(self.eval(*id, scope)?)),
+            Action::If(id, yes, no) => {
+                let value = self.eval(*id, scope)?;
+                let cond = self.force(&value, scope)?;
+                cond.collapse()?;
+                let branch = match cond.data {
+                    J::Bool(true) => yes,
+                    J::Bool(false) => no,
+                    _ => return Err(Fault::ty("expected Bool")),
+                };
+                let child = self.child(scope, "branch");
+                return self.block(branch, child);
+            }
+            Action::With(kind, id, body) => {
+                if kind == "model" && !self.oracles.project() {
+                    return Err(Fault::new(
+                        "ConfigurationError",
+                        "with model requires a project manifest",
+                    ));
+                }
+                let v = match self.eval(*id, scope)? {
+                    Value::Ready(s) => s,
+                    _ => return Err(Fault::ty(&format!("{kind} needs a definite value; use !!"))),
+                };
+                let previous = self.oracles.settings.clone();
+                if kind == "model" {
+                    self.oracles.select(&v.data)?;
+                } else {
+                    let temp = v.data.number()?;
+                    if !(0.0..=2.0).contains(&temp) {
+                        return Err(Fault::ty("temperature must be a number between 0 and 2"));
+                    }
+                    self.oracles.settings.temperature = Some(temp);
+                }
+                let child = self.child(scope, kind);
+                let result = self.block(body, child);
+                self.oracles.settings = previous;
+                return result;
+            }
+        }
+        Ok(None)
+    }
+
+    fn eval(&mut self, id: Id, scope: Scope) -> Res<Value> {
+        self.enter()?;
+        let expr = &self.exprs[id];
+        let result = self.expression(expr, scope);
+        self.depth -= 1;
+        result
+    }
+
+    fn values(&mut self, ids: &[Id], scope: Scope) -> Res<Vec<Value>> {
+        let mut values = Vec::new();
+        for id in ids {
+            values.push(self.eval(*id, scope)?);
+        }
+        Ok(values)
+    }
+
+    fn expression(&mut self, expr: &Expr, scope: Scope) -> Res<Value> {
+        match &expr.form {
+            Form::Quoted(_) | Form::Constant(_) | Form::Number(_) => {
+                let mut s = Sample::plain(expr.literal()?);
+                s.citations.push(J::Int(expr.line as i64));
+                Ok(Value::Ready(Rc::new(s)))
+            }
+            Form::Name(name) => match self.lookup(scope, name)? {
+                Binding::Data(v) => Ok(v),
+                _ => Err(Fault::ty("functions must be called")),
+            },
+            Form::Collapse(id) => {
+                let v = self.eval(*id, scope)?;
+                let s = self.force(&v, scope)?;
+                s.collapse()?;
+                Ok(Value::Ready(s))
+            }
+            Form::Attribute(id, name) => {
+                let v = self.eval(*id, scope)?;
+                match name.as_str() {
+                    "owner" => Ok(Value::plain(match v {
+                        Value::Ready(_) => text("certain"),
+                        Value::Lazy(i) => match self.lazy[i].owner {
+                            Some(owner) => text(&self.envs[owner].label),
+                            None => J::Null,
+                        },
+                    })),
+                    "confidence" | "because" | "decision" | "resolution" | "citations" => {
+                        let s = self.force(&v, scope)?;
+                        Ok(Value::Ready(Rc::new(s.metadata(name)?)))
+                    }
+                    _ => self.lift(Op::Field(name.clone()), vec![v]),
+                }
+            }
+            Form::Unary(op, id) => {
+                if op == "-" && self.exprs[*id].is_min_magnitude() {
+                    let mut s = Sample::plain(J::Int(i64::MIN));
+                    s.citations.push(J::Int(expr.line as i64));
+                    return Ok(Value::Ready(Rc::new(s)));
+                }
+                let v = self.eval(*id, scope)?;
+                self.lift(Op::Unary(op.clone()), vec![v])
+            }
+            Form::Binary(op, left, right) => {
+                let a = self.eval(*left, scope)?;
+                let b = self.eval(*right, scope)?;
+                if (op == "==" || op == "!=")
+                    && (matches!(a, Value::Lazy(_)) || matches!(b, Value::Lazy(_)))
+                {
+                    return Err(Fault::ty(
+                        "== and != are undefined on maybes; use ~= or collapse with !!",
+                    ));
+                }
+                if op == "~=" || op == "?!=" {
+                    return Ok(self.defer(Recipe::Judge(op == "?!=", a, b, expr.line), false));
+                }
+                self.lift(Op::Binary(op.clone()), vec![a, b])
+            }
+            Form::Index(id, key) => {
+                let v = self.eval(*id, scope)?;
+                let k = self.eval(*key, scope)?;
+                self.lift(Op::Index, vec![v, k])
+            }
+            Form::List(ids) => {
+                let values = self.values(ids, scope)?;
+                self.lift(Op::Call("listOf".to_string()), values)
+            }
+            Form::Call(target, ids) => match &self.exprs[*target].form {
+                Form::Attribute(receiver, name) => {
+                    let mut args = vec![self.eval(*receiver, scope)?];
+                    args.extend(self.values(ids, scope)?);
+                    self.lift(Op::Method(name.clone()), args)
+                }
+                Form::Name(name) => {
+                    if name == "sample" && ids.len() != 1 {
+                        return Err(Fault::ty("sample expects exactly one argument"));
+                    }
+                    let args = self.values(ids, scope)?;
+                    self.call(name, args, scope)
+                }
+                _ => Err(Fault::ty("only named functions or member methods can be called")),
+            },
+        }
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Value>, scope: Scope) -> Res<Value> {
+        match name {
+            "sample" => return Ok(Value::Ready(self.force(&args[0], scope)?)),
+            "hi" if args.is_empty() => return Ok(Value::plain(text("hi! 🐈\u{200d}⬛"))),
+            "hi" => return Err(Fault::ty("hi() takes no arguments")),
+            "print" => {
+                let mut parts = Vec::new();
+                for v in args {
+                    parts.push(self.force(&v, scope)?.data.display());
+                }
+                let line = parts.join(" ");
+                if self.host {
+                    send(J::List(vec![text("out"), J::Str(line)]))?;
+                } else {
+                    println!("{line}");
+                }
+                return Ok(Value::plain(J::Null));
+            }
+            _ if stdlib::intrinsic(name) => return self.lift(Op::Call(name.to_string()), args),
+            _ => (),
+        }
+        match self.lookup(scope, name)? {
+            Binding::Function(Action::Function(_, params, result, body), closure) => {
+                if args.len() != params.len() {
+                    return Err(Fault::ty(&format!(
+                        "{name} expects {} arguments, got {}",
+                        params.len(),
+                        args.len()
+                    )));
+                }
+                let child = self.child(closure, name);
+                for ((param, typ), value) in params.iter().zip(args) {
+                    let checked = self.typed(value, typ)?;
+                    self.define(child, param, Binding::Data(checked))?;
+                }
+                let v = self.block(body, child)?.unwrap_or_else(|| Value::plain(J::Null));
+                self.typed(v, result)
+            }
+            _ => Err(Fault::ty(&format!("'{name}' is not callable"))),
+        }
+    }
+}

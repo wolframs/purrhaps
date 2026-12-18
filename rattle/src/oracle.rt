@@ -1,0 +1,402 @@
+//! The two lanes share a budget. A named route is selected at force time.
+use crate::sample::Sample;
+use crate::syntax::Type;
+use crate::{Fault, J, Res, policy, receive, send, text, types};
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+pub struct Settings {
+    pub temperature: Option<f64>,
+    pub generative: J,
+    pub decision: J,
+}
+
+pub struct Oracles {
+    pub settings: Settings,
+    pub calls: usize,
+    budget: usize,
+    seed: u64,
+    streams: BTreeMap<String, u64>,
+    terminal: u64,
+    config: J,
+}
+
+impl Oracles {
+    pub fn new(config: J) -> Res<Self> {
+        let seed = config
+            .field("seed")
+            .string()?
+            .parse::<u64>()
+            .map_err(|_| Fault::ty("invalid seed"))?;
+        let budget = config.field("budget").int()? as usize;
+        let settings = Settings {
+            temperature: None,
+            generative: config.field("generative"),
+            decision: config.field("decision"),
+        };
+        Ok(Self {
+            settings,
+            calls: 0,
+            budget,
+            seed,
+            streams: BTreeMap::new(),
+            terminal: seed,
+            config,
+        })
+    }
+
+    pub fn project(&self) -> bool {
+        self.config.get("routes").is_some()
+    }
+
+    pub fn backend(&self, decision: bool) -> &'static str {
+        let route = if decision {
+            &self.settings.decision
+        } else {
+            &self.settings.generative
+        };
+        let key = if decision {
+            "external_decision"
+        } else {
+            "external_generative"
+        };
+        if *route != J::Null {
+            "ConfiguredOracle"
+        } else if self.config.field(key) == J::Bool(true) {
+            "CommandOracle"
+        } else {
+            "DemoOracle"
+        }
+    }
+
+    pub fn select(&mut self, route: &J) -> Res<()> {
+        let key = route
+            .string()
+            .map_err(|_| Fault::ty("model route needs a definite String; use !!"))?;
+        let profile = self.config.field("routes").field(key);
+        match profile.field("kind") {
+            J::Str(kind) if kind == "decision" => self.settings.decision = route.clone(),
+            J::Str(kind) if kind == "generative" => self.settings.generative = route.clone(),
+            _ => return Err(Fault::new("ConfigurationError", "unknown model route")),
+        }
+        Ok(())
+    }
+
+    pub fn read(&mut self, mode: &str, seed: &Sample, typ: &Type, line: usize) -> Res<Sample> {
+        if mode == "escalate" {
+            return self.resolve(seed, typ, line);
+        }
+        if mode == "definitely" {
+            if matches!(&seed.data,J::Map(m) if m.len() == 3 && m.get("options").is_some() &&
+                    m.get("question").is_some() && m.get("context").is_some())
+            {
+                types::check(&seed.data, &Type::named("DecisionInput"))?;
+                let answer = self.ask(
+                    "decision",
+                    &seed.data,
+                    typ,
+                    line,
+                    &self.settings.decision.clone(),
+                    J::Null,
+                )?;
+                return Ok(Sample::derived(answer.data.clone(), &[&answer, seed], None));
+            }
+            if seed.decision == J::Null {
+                return Err(Fault::ty(
+                    "definitely needs a DecisionInput or a decision expression such as ?!=",
+                ));
+            }
+            types::check(&seed.data, typ)?;
+            return Ok(seed.clone());
+        }
+        let answer = self.ask(
+            "read",
+            &seed.data,
+            typ,
+            line,
+            &self.settings.generative.clone(),
+            J::Null,
+        )?;
+        Ok(Sample::derived(
+            answer.data.clone(),
+            &[seed, &answer],
+            answer.reason.clone(),
+        ))
+    }
+
+    pub fn judge(&mut self, difference: bool, a: &Sample, b: &Sample, line: usize) -> Res<Sample> {
+        let input = J::List(vec![a.data.clone(), b.data.clone()]);
+        let (kind, route) = if difference {
+            ("difference", self.settings.decision.clone())
+        } else {
+            ("equivalence", self.settings.generative.clone())
+        };
+        let answer = self.ask(kind, &input, &Type::named("Bool"), line, &route, J::Null)?;
+        Ok(Sample::derived(
+            answer.data.clone(),
+            &[&answer, a, b],
+            answer.reason.clone(),
+        ))
+    }
+
+    fn ask(
+        &mut self,
+        kind: &str,
+        input: &J,
+        typ: &Type,
+        line: usize,
+        route: &J,
+        prior: J,
+    ) -> Res<Sample> {
+        self.calls = policy::reserve(self.calls, self.budget).ok_or_else(|| {
+            Fault::new(
+                "OracleError",
+                &format!("oracle call budget exhausted ({})", self.budget),
+            )
+        })?;
+        let decision = kind == "decision" || kind == "difference";
+        let options = match kind {
+            "difference" => J::List(vec![J::Bool(false), J::Bool(true)]),
+            "decision" | "resolve" => input.field("options"),
+            _ => J::Null,
+        };
+        let key = route.string().unwrap_or("");
+        let profile = self.config.field("routes").field(key);
+        let external = if *route == J::Null {
+            self.config.field(if decision {
+                "external_decision"
+            } else {
+                "external_generative"
+            })
+        } else {
+            profile.field("external")
+        };
+        let default_temp = if decision {
+            0.7
+        } else {
+            profile.field("temperature").number().unwrap_or(0.7)
+        };
+        let temperature = self.settings.temperature.unwrap_or(default_temp);
+        let answer = if external == J::Bool(true) {
+            let mut request = object!(
+                "kind" => text(kind), "input" => input.clone(), "line" => J::Int(line as i64),
+                "temperature" => J::Float(temperature),
+                "protocol" => text(if decision { "purrhaps/2" } else { "purrhaps/1" }),
+                "type" => if typ.name.is_empty() { J::Null } else { text(&typ.canonical()) }
+            );
+            if let J::Map(fields) = &mut request {
+                if options != J::Null {
+                    fields.insert("options".to_string(), options.clone());
+                }
+                if prior != J::Null {
+                    fields.insert("prior_decision".to_string(), prior);
+                }
+                if *route != J::Null {
+                    fields.insert(
+                        "temperature_explicit".to_string(),
+                        J::Bool(self.settings.temperature.is_some()),
+                    );
+                }
+            }
+            send(J::List(vec![text("ask"), route.clone(), request]))?;
+            let reply = receive()?;
+            if let Some(error) = reply.get("error") {
+                return Err(Fault::new(error.string()?, reply.field("message").string()?));
+            }
+            reply
+        } else {
+            let mut stream = self.streams.get(key).copied().unwrap_or(self.seed);
+            let result = demo(kind, input, typ, line, temperature, &mut stream)?;
+            self.streams.insert(key.to_string(), stream);
+            result
+        };
+        // The adapter validates the full protocol, including textual caveats and
+        // citations. Only the bounded answer is allowed into the program.
+        let mut sample = Sample::plain(answer.field("value"));
+        sample.confidence = answer.field("confidence").number()?;
+        if !(0.0..=1.0).contains(&sample.confidence) {
+            return Err(Fault::new("OracleError", "confidence must be between 0 and 1"));
+        }
+        sample.gate = sample.confidence;
+        if options != J::Null && !options.list()?.contains(&sample.data) {
+            return Err(Fault::new(
+                "OracleError",
+                "decision value must strictly match one supplied option",
+            ));
+        }
+        if decision {
+            sample.decision = object!("kind" => text(kind),"input" => input.clone(),"options" => options,
+                                      "selected" => sample.data.clone(),"scores" => answer.field("scores"));
+        } else {
+            sample.reason = Some(answer.field("because").string()?.to_string());
+            sample.citations = answer.field("citations").list()?.to_vec();
+        }
+        types::check(&sample.data, typ)?;
+        Ok(sample)
+    }
+
+    // SplitMix64 rejection sampling, independent of all demo route streams.
+    fn choose(&mut self, count: u64) -> usize {
+        let cutoff = 0u64.wrapping_sub(count) % count;
+        loop {
+            self.terminal = self.terminal.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = self.terminal;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^= z >> 31;
+            if z >= cutoff {
+                return (z % count) as usize;
+            }
+        }
+    }
+
+    fn resolve(&mut self, seed: &Sample, typ: &Type, line: usize) -> Res<Sample> {
+        types::check(&seed.data, &Type::named("DecisionInput"))?;
+        let options = seed.data.field("options");
+        let choices = options.list()?;
+        for item in choices {
+            types::check(item, typ)?;
+        }
+        let policy_data = self.config.field("escalation");
+        let threshold = policy_data.field("threshold").number().unwrap_or(0.8);
+        let exposure = policy_data
+            .get("exposure")
+            .cloned()
+            .unwrap_or_else(|| text("blind"));
+        let judge = policy_data
+            .get("decision")
+            .unwrap_or(&self.settings.decision)
+            .clone();
+        let writer = policy_data
+            .get("generative")
+            .unwrap_or(&self.settings.generative)
+            .clone();
+        let decision = self.ask("decision", &seed.data, typ, line, &judge, J::Null)?;
+        let mut attempts = vec![attempt("decision", judge, &decision, seed)];
+        let mut history_gate = seed.gate.min(decision.confidence);
+        let mut probability = J::Null;
+        let (strategy, mut result) = if policy::accepts(
+            decision.confidence >= threshold,
+            seed.confidence >= threshold,
+        ) {
+            (
+                "decision",
+                Sample::derived(decision.data.clone(), &[&decision, seed], None),
+            )
+        } else {
+            let prior = if exposure == text("informed") {
+                object!("value" => decision.data.clone(),"confidence" => J::Float(decision.confidence),
+                        "scores" => decision.decision.field("scores"))
+            } else {
+                J::Null
+            };
+            let answer = self.ask("resolve", &seed.data, typ, line, &writer, prior)?;
+            attempts.push(attempt("generative", writer, &answer, seed));
+            history_gate = history_gate.min(answer.confidence);
+            if policy::accepts(answer.confidence >= threshold, seed.confidence >= threshold) {
+                (
+                    "generative",
+                    Sample::derived(answer.data.clone(), &[seed, &answer], answer.reason.clone()),
+                )
+            } else if policy_data.field("on_low_confidence") == text("random") {
+                let mut picked = Sample::plain(choices[self.choose(choices.len() as u64)].clone());
+                picked.confidence = 0.0;
+                picked.citations = seed.citations.clone();
+                picked.decision = object!("kind" => text("random"),"input" => seed.data.clone(),
+                    "options" => options.clone(),"selected" => picked.data.clone(),"scores" => J::Null);
+                probability = J::Float(1.0 / choices.len() as f64);
+                ("random", picked)
+            } else {
+                return Err(Fault::new(
+                    "UncertaintyException",
+                    "escalation answers are below the configured confidence threshold",
+                ));
+            }
+        };
+        result.history_gate = history_gate;
+        result.resolution = object!("strategy" => text(strategy),"exposure" => exposure,
+            "forced" => J::Bool(strategy == "random"),"threshold" => J::Float(threshold),
+            "selectionProbability" => probability,"decision" => decision.decision,"attempts" => J::List(attempts));
+        Ok(result)
+    }
+}
+
+fn attempt(kind: &str, route: J, answer: &Sample, seed: &Sample) -> J {
+    object!("kind" => text(kind),"route" => route,"value" => answer.data.clone(),
+        "reportedConfidence" => J::Float(answer.confidence),
+        "effectiveConfidence" => J::Float(answer.confidence.min(seed.confidence)),
+        "scores" => answer.decision.field("scores"))
+}
+
+fn normalize(value: &J) -> String {
+    let s = value.display().to_lowercase();
+    let word = s.trim().trim_matches(|c| matches!(c, '.' | '!' | '?'));
+    match word {
+        "cat" | "kitty" | "feline" => "cat".to_string(),
+        "sunny" | "happy" | "cheerful" | "☀\u{fe0f}" => "sunny".to_string(),
+        _ => word.to_string(),
+    }
+}
+
+fn first_integer(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = if i > 0 && bytes[i - 1] == b'-' { i - 1 } else { i };
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            return s[start..end].parse::<i64>().ok();
+        }
+    }
+    None
+}
+
+fn demo(kind: &str, input: &J, typ: &Type, line: usize, temp: f64, stream: &mut u64) -> Res<J> {
+    let mut value = input.clone();
+    let mut confidence = 0.92;
+    let mut reason = "The demo oracle preserved the declaration's input.";
+    let mut citations = vec![J::Int(line as i64)];
+    if kind == "decision" || kind == "resolve" {
+        value = input.field("options").list()?[0].clone();
+        reason =
+            "The offline demo selected the first permitted option; no model inference was performed.";
+        citations.clear();
+    } else if kind == "equivalence" || kind == "difference" {
+        let pair = input.list()?;
+        value = J::Bool((normalize(&pair[0]) == normalize(&pair[1])) == (kind == "equivalence"));
+        confidence = 0.94;
+        reason = "The demo oracle compared normalized words and its tiny synonym table.";
+    } else if *input == object!("self" => text("purrhaps")) {
+        value = text("I can't introspect reliably");
+        confidence = 0.26;
+        reason = "The demo oracle has no introspective machinery.";
+    } else if typ.canonical() == "Int" && matches!(input, J::Str(_)) {
+        let hint = input.string()?.to_lowercase();
+        let mut n = if hint.contains("answer to everything") || hint.contains("meaning of life") {
+            reason = "The declaration strongly implied 42.";
+            42
+        } else if let Some(number) = first_integer(&hint) {
+            reason = "The demo oracle extracted the first integer.";
+            number
+        } else {
+            confidence = 0.4;
+            reason = "The demo oracle could not infer an integer.";
+            0
+        };
+        if temp > 0.0 && confidence >= 0.8 {
+            *stream = stream
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            n = n.saturating_add([0, 0, 0, -1, 1][((*stream >> 32) % 5) as usize]);
+        }
+        value = J::Int(n);
+    } else if typ.canonical() == "String" {
+        value = J::Str(input.display());
+    } else if typ.canonical() == "Float" && input.number().is_ok() {
+        value = J::Float(input.number()?);
+    }
+    Ok(object!("value" => value,"confidence" => J::Float(confidence),
+               "because" => text(reason),"citations" => J::List(citations)))
+}

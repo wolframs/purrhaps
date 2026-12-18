@@ -11,6 +11,7 @@ license = "MIT"
 
 [project.scripts]
 purrhaps = "purrhaps.__main__:main"
+prr = "purrhaps.rattle:main"
 
 [tool.setuptools.packages.find]
 include = ["purrhaps*"]

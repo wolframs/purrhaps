@@ -5,15 +5,30 @@
 Files end in `.prr`. Values may change their minds. Equality requires an opinion.
 The borrow checker has been replaced by the ecology.
 
-Purrhaps includes a working tree-walking interpreter and a **native Rust
-transpiler**, sharing a handwritten parser, lazy uncertain values, provenance,
-and pluggable oracles. The Python tools run on Python 3.11+ with **no runtime
-dependencies**. Generated Rust projects use Cargo with `serde_json`, `toml`, and `url`.
+**Rattle-cats have entered the box.** The [Rattle implementation](dogs/rattle.md)
+reads `.prr` directly. Its handwritten parser feeds both a tree-walking interpreter
+and a native Rust emitter. The offline binary runs on its own. The `prr` launcher
+adds project manifests, external model adapters and Cargo project packaging with
+Python 3.11+ and its standard library. The original Python implementation remains
+available for comparison.
 
 ## First contact
 
-This is an experimental language under active development. Start with the offline
-demo; live models are optional and configured through a project manifest.
+This is an experimental language. Start with the offline demo. Live models are
+optional and configured through a project manifest.
+
+On x86-64 Linux, the first build bootstraps [Rattle](https://github.com/anthropics/rattle)
+from source. Allow several hours and read the [build requirements](dogs/rattle.md)
+first. Later builds reuse that toolchain.
+
+```sh
+make rattle
+build/purrhaps examples/rattle_cats.prr --stats
+./prr --project examples/projects/escalation --stats
+make test-rattle
+```
+
+The Python reference interpreter is available immediately from a checkout.
 
 ```sh
 git clone https://github.com/wolframs/purrhaps.git
@@ -52,7 +67,8 @@ with temperature(0.0) {
 }
 ```
 
-Optional installation into your own virtual environment:
+Optional installation into your own virtual environment gives you both launchers.
+Use `prr` with the compiled Rattle binary or `purrhaps` for the Python reference.
 
 ```sh
 python3 -m venv .venv
@@ -63,8 +79,8 @@ python3 -m venv .venv
 ## Enter Rust-land
 
 ```sh
-python3 -m purrhaps examples/hello.prr --emit-rust build/rust-hello
-cargo run --manifest-path build/rust-hello/Cargo.toml -- --stats
+./prr examples/hello.prr --emit-rust build/from-rattle
+cargo run --manifest-path build/from-rattle/Cargo.toml -- --stats
 ```
 
 This emits a new Cargo project containing generated Rust functions and a native
@@ -73,9 +89,9 @@ language constructs are supported, including lazy oracle reads, scope caches,
 functions, provenance validation, and the ecology. Existing output directories
 are never overwritten; choose a fresh destination for each transpilation.
 
-Native `Int` is checked signed 64-bit; the Python interpreter uses arbitrary-sized
+Rattle and native Rust use checked signed 64-bit `Int`. The Python interpreter uses arbitrary-sized
 integers. Nonzero-temperature demo sequences differ between backends. Objects
-and arrays print as compact JSON in both backends. See the [Rust backend guide](dogs/rust.md)
+and arrays print as compact JSON in all three engines. See the [Rust backend guide](dogs/rust.md)
 for builds, oracle configuration, verification, and the remaining differences.
 
 ## The laws of uncertain cats
@@ -168,8 +184,8 @@ OpenAI-compatible endpoint, local Ollama, an existing Codex/Claude login, or you
 own subprocess adapter. API credentials are referenced by environment name.
 
 ```sh
-python3 -m purrhaps --project examples/projects/routing --check
-python3 -m purrhaps --project examples/projects/routing --stats
+./prr --project examples/projects/routing --check
+./prr --project examples/projects/routing --stats
 ```
 
 ```kotlin
@@ -191,7 +207,7 @@ An included adapter speaks to an existing local Ollama server. Choose a model
 already installed on that server:
 
 ```sh
-python3 -m purrhaps examples/hello.prr \
+./prr examples/hello.prr \
   --oracle-command 'python3 -m purrhaps.ollama --model YOUR_INSTALLED_MODEL' \
   --timeout 150 --max-calls 30 --stats
 ```
@@ -205,7 +221,7 @@ mock responses; a live model is not required by the test suite.
 Decision models have their own adapter and command:
 
 ```sh
-python3 -m purrhaps examples/decisions.prr \
+./prr examples/decisions.prr \
   --oracle-command 'python3 -m purrhaps.ollama --model YOUR_CHAT_MODEL' \
   --decision-oracle-command 'python3 -m purrhaps.ollama_decision --model YOUR_DECISION_MODEL' \
   --timeout 150 --stats
@@ -224,9 +240,9 @@ There are no automatic retries, so a failed call does not silently multiply cost
 ## Useful controls
 
 ```sh
-python3 -m purrhaps examples/hello.prr --check   # syntax only, zero oracle calls
-python3 -m purrhaps examples/hello.prr --seed 7  # reproducible demo PRNG sequence
-python3 -m purrhaps examples/uncertainty.prr    # deliberate collapse failure
+./prr examples/hello.prr --check   # syntax only, zero oracle calls
+./prr examples/hello.prr --seed 7  # reproducible demo PRNG sequence
+./prr examples/uncertainty.prr    # deliberate collapse failure
 ```
 
 `--stats` reports oracle backends and the shared call count on stderr. `--max-calls` defaults

@@ -1,0 +1,6 @@
+module(name = "purrhaps")
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../build/upstream/rattle",
+)

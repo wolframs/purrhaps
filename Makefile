@@ -1,10 +1,22 @@
-.PHONY: test demo check
+.PHONY: test demo check bootstrap rattle test-rattle
+
+BAZEL ?= ../build/bin/bazel
+
+bootstrap:
+	./rattle/bootstrap.sh
+
+rattle: bootstrap
+	cd rattle && $(BAZEL) build //:purrhaps
+	install -m755 rattle/bazel-bin/purrhaps build/purrhaps
 
 test:
 	python3 -m unittest discover -s tests -v
 
-demo:
-	python3 -m purrhaps examples/hello.prr --stats
+test-rattle: rattle
+	python3 -m unittest discover -s tests -p test_rattle.py -v
 
-check:
-	@for source in examples/*.prr examples/projects/*/*.prr; do python3 -m purrhaps "$$source" --check || exit; done
+demo: rattle
+	./prr examples/hello.prr --stats
+
+check: rattle
+	@for source in examples/*.prr examples/projects/*/*.prr; do ./prr "$$source" --check || exit; done

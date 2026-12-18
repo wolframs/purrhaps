@@ -12,7 +12,7 @@ from .syntax import Parser, PurrhapsError
 from .transpile import transpile
 
 
-def main(argv=None):
+def main(argv=None, *, rattle=False):
     parser = argparse.ArgumentParser(description="Purrhaps: an experimental language of uncertain cats.")
     parser.add_argument("file", type=Path, nargs="?", help=".prr source file (use - for stdin; defaults to project entry)")
     parser.add_argument("--version", action="version", version=f"Purrhaps {__version__}")
@@ -59,6 +59,9 @@ def main(argv=None):
                 raise ConfigurationError("supply a source file or configure a project entry")
             options.file = project.root / project.data["project"]["entry"]
         source = sys.stdin.read() if str(options.file) == "-" else options.file.read_text(encoding="utf-8")
+        if rattle:
+            from .rattle import run
+            return run(source, project, options)
         if options.emit_rust:
             destination = (transpile(source, options.emit_rust, project=project) if project is not None
                            else transpile(source, options.emit_rust))

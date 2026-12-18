@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+#[macro_use]
+mod data;
+mod emit;
+mod oracle;
+mod policy;
+mod runtime;
+mod sample;
+mod stdlib;
+mod syntax;
+mod types;
+
+use data::{J, text};
+use std::io::{self, Read, Write};
+
+type Res<T> = Result<T, Fault>;
+
+struct Fault {
+    kind: String,
+    message: String,
+    line: Option<usize>,
+}
+
+impl Fault {
+    fn new(kind: &str, message: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            message: message.to_string(),
+            line: None,
+        }
+    }
+    fn ty(message: &str) -> Self {
+        Self::new("TypeError", message)
+    }
+    fn at(mut self, line: usize) -> Self {
+        if self.line.is_none() {
+            self.line = Some(line);
+        }
+        self
+    }
+    fn report(&self) {
+        if let Some(line) = self.line {
+            eprintln!("{}: line {}: {}", self.kind, line, self.message);
+        } else {
+            eprintln!("{}: {}", self.kind, self.message);
+        }
+    }
+}
+
+fn receive() -> Res<J> {
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|_| Fault::new("OracleError", "cannot read adapter reply"))?;
+    data::packet(&line)
+}
+
+fn send(value: J) -> Res<()> {
+    println!("{}", value.json());
+    io::stdout()
+        .flush()
+        .map_err(|_| Fault::new("OracleError", "cannot write adapter request"))
+}
+
+fn run() -> Res<()> {
+    let mut file = String::new();
+    let mut config = object!("budget" => J::Int(1000), "seed" => text("0"));
+    let mut check = false;
+    let mut rust_source = false;
+    let mut stats = false;
+    let mut host = false;
+    let usage = "purrhaps [FILE|-] [--check|--rust-source] [--stats] [--seed N] [--max-calls N]";
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{usage}");
+                return Ok(());
+            }
+            "--check" => check = true,
+            "--rust-source" => rust_source = true,
+            "--stats" => stats = true,
+            "--host" => host = true,
+            "--seed" | "--max-calls" => {
+                let value = args.next().ok_or_else(|| Fault::new("Usage", usage))?;
+                if let J::Map(fields) = &mut config {
+                    if arg == "--seed" {
+                        let seed = value.parse::<i64>().map_err(|_| Fault::new("Usage", usage))?;
+                        fields.insert("seed".to_string(), text(&(seed as u64).to_string()));
+                    } else {
+                        let max = value.parse::<i64>().map_err(|_| Fault::new("Usage", usage))?;
+                        if max < 1 {
+                            return Err(Fault::new("Usage", "max-calls must be positive"));
+                        }
+                        fields.insert("budget".to_string(), J::Int(max));
+                    }
+                }
+            }
+            _ if file.is_empty() && (!arg.starts_with('-') || arg == "-") => file = arg,
+            _ => return Err(Fault::new("Usage", usage)),
+        }
+    }
+    if (check && rust_source) || (host && (check || rust_source || !file.is_empty())) {
+        return Err(Fault::new("Usage", usage));
+    }
+    let source = if host {
+        config = receive()?;
+        config.field("source").string()?.to_string()
+    } else if file.is_empty() || file == "-" {
+        file = "-".to_string();
+        let mut s = String::new();
+        io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|_| Fault::new("IOError", "cannot read stdin"))?;
+        s
+    } else {
+        std::fs::read_to_string(&file).map_err(|_| Fault::new("IOError", "cannot read source file"))?
+    };
+    let program = syntax::parse(&source)?;
+    if rust_source {
+        print!("{}", emit::rust(&program, &source)?);
+        return Ok(());
+    }
+    if check {
+        println!("{file}: syntax is purrfect");
+        return Ok(());
+    }
+    let mut rt = runtime::Runtime::new(&program, config, host)?;
+    let result = rt.run(&program.body);
+    if stats {
+        eprintln!(
+            "engine=rattle oracle={} decision_oracle={} calls={}",
+            rt.oracles.backend(false),
+            rt.oracles.backend(true),
+            rt.oracles.calls
+        );
+    }
+    result
+}
+
+fn main() {
+    if let Err(fault) = run() {
+        fault.report();
+        std::process::exit(1);
+    }
+}

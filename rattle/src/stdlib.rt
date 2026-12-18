@@ -1,0 +1,354 @@
+//! Operations on concrete samples only. The evaluator handles lifting and provenance.
+use crate::syntax::Type;
+use crate::{Fault, J, Res, text, types};
+use std::cmp::Ordering;
+
+#[derive(Clone)]
+pub enum Op {
+    Unary(String),
+    Binary(String),
+    Field(String),
+    Index,
+    Call(String),
+    Method(String),
+}
+
+pub fn apply(op: &Op, args: &[J]) -> Res<J> {
+    match op {
+        Op::Unary(name) => match (name.as_str(), &args[0]) {
+            ("!", J::Bool(b)) => Ok(J::Bool(!*b)),
+            ("-", J::Int(n)) => integer(n.checked_neg()),
+            ("-", J::Float(n)) => Ok(J::Float(-*n)),
+            ("!", _) => Err(Fault::ty("! requires Bool")),
+            _ => Err(Fault::ty("unary - requires a number")),
+        },
+        Op::Binary(name) => binary(name, &args[0], &args[1]),
+        Op::Field(name) => field(&args[0], name),
+        Op::Index => index(&args[0], &args[1], false),
+        Op::Call(name) => call(name, args),
+        Op::Method(name) => method(&args[0], name, &args[1..]),
+    }
+}
+
+fn integer(n: Option<i64>) -> Res<J> {
+    n.map(J::Int)
+        .ok_or_else(|| Fault::ty("integer overflow (Int is signed 64-bit)"))
+}
+
+fn equal(a: &J, b: &J) -> bool {
+    match (a, b) {
+        (J::Bool(x), _) => equal(&J::Int(*x as i64), b),
+        (_, J::Bool(y)) => equal(a, &J::Int(*y as i64)),
+        (J::Int(x), J::Float(y)) | (J::Float(y), J::Int(x)) => *x as f64 == *y,
+        (J::List(xs), J::List(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| equal(x, y))
+        }
+        (J::Map(xs), J::Map(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .all(|(k, x)| ys.get(k.as_str()).is_some_and(|y| equal(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+fn compare(a: &J, b: &J) -> Res<Ordering> {
+    match (a, b) {
+        (J::Int(x), J::Int(y)) => Ok(x.cmp(y)),
+        (J::Str(x), J::Str(y)) => Ok(x.cmp(y)),
+        _ => a
+            .number()?
+            .partial_cmp(&b.number()?)
+            .ok_or_else(|| Fault::ty("invalid comparison")),
+    }
+}
+
+fn binary(op: &str, a: &J, b: &J) -> Res<J> {
+    match op {
+        "to" => return Ok(object!("first" => a.clone(),"second" => b.clone())),
+        "==" | "!=" => return Ok(J::Bool(equal(a, b) == (op == "=="))),
+        "&&" | "||" => {
+            return match (a, b) {
+                (J::Bool(x), J::Bool(y)) => Ok(J::Bool(if op == "&&" { *x && *y } else { *x || *y })),
+                _ => Err(Fault::ty(&format!("{op} requires Bool operands"))),
+            };
+        }
+        "<" | "<=" | ">" | ">=" => {
+            let order = compare(a, b)?;
+            return Ok(J::Bool(match op {
+                "<" => order == Ordering::Less,
+                ">" => order == Ordering::Greater,
+                "<=" => order != Ordering::Greater,
+                _ => order != Ordering::Less,
+            }));
+        }
+        _ => (),
+    }
+    if let (J::Str(x), J::Str(y)) = (a, b) {
+        if op == "+" {
+            return Ok(J::Str(format!("{x}{y}")));
+        }
+    }
+    if let (J::Int(x), J::Int(y)) = (a, b) {
+        match op {
+            "+" => return integer(x.checked_add(*y)),
+            "-" => return integer(x.checked_sub(*y)),
+            "*" => return integer(x.checked_mul(*y)),
+            "%" => {
+                if *y == 0 {
+                    return Err(Fault::ty("integer modulo by zero"));
+                }
+                let r = x.checked_rem(*y).unwrap_or(0);
+                return Ok(J::Int(if r != 0 && (r < 0) != (*y < 0) { r + *y } else { r }));
+            }
+            _ => (),
+        }
+    }
+    let x = a.number()?;
+    let y = b.number()?;
+    let n = match op {
+        "+" => x + y,
+        "-" => x - y,
+        "*" => x * y,
+        "/" | "%" if y == 0.0 => return Err(Fault::ty("division by zero")),
+        "/" => x / y,
+        "%" => {
+            let r = x % y;
+            if r != 0.0 && (r < 0.0) != (y < 0.0) {
+                r + y
+            } else {
+                r
+            }
+        }
+        _ => return Err(Fault::ty("invalid operation")),
+    };
+    if !n.is_finite() {
+        return Err(Fault::ty("non-finite arithmetic result"));
+    }
+    Ok(J::Float(n))
+}
+
+fn field(v: &J, name: &str) -> Res<J> {
+    match (v, name) {
+        (J::List(xs), "size") => Ok(J::Int(xs.len() as i64)),
+        (J::Map(m), "size") => Ok(J::Int(m.len() as i64)),
+        (J::Map(m), "keys") => Ok(J::List(m.keys().map(|k| text(k)).collect())),
+        (J::Map(m), "values") => Ok(J::List(m.values().cloned().collect())),
+        (J::Str(s), "length") => Ok(J::Int(s.chars().count() as i64)),
+        _ => v
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Fault::ty(&format!("no field '{name}'"))),
+    }
+}
+
+fn index(v: &J, key: &J, nullable: bool) -> Res<J> {
+    if matches!(v, J::Map(_)) {
+        return Ok(v.field(key.string()?));
+    }
+    let i = key.int()?;
+    let value = match v {
+        J::List(xs) => xs.get(i as usize).cloned(),
+        J::Str(s) => s.chars().nth(i as usize).map(|c| J::Str(c.to_string())),
+        _ => return Err(Fault::ty("indexing requires a List, String or Map")),
+    };
+    if nullable {
+        Ok(value.unwrap_or(J::Null))
+    } else {
+        value.ok_or_else(|| Fault::ty("index out of bounds (indices must be nonnegative)"))
+    }
+}
+
+pub fn intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "listOf" | "mapOf" | "emptyList" | "emptyMap" | "minOf" | "maxOf" | "abs"
+    ) || types::record(name)
+}
+
+fn abs(v: &J) -> Res<J> {
+    match v {
+        J::Int(n) => integer(n.checked_abs()),
+        _ => Ok(J::Float(v.number()?.abs())),
+    }
+}
+
+fn call(name: &str, args: &[J]) -> Res<J> {
+    match name {
+        "listOf" => Ok(J::List(args.to_vec())),
+        "emptyList" if args.is_empty() => Ok(J::List(vec![])),
+        "mapOf" | "emptyMap" if name == "mapOf" || args.is_empty() => {
+            let mut out = std::collections::BTreeMap::new();
+            for pair in args {
+                types::check(pair, &Type::named("Pair"))?;
+                out.insert(pair.field("first").string()?.to_string(), pair.field("second"));
+            }
+            Ok(J::Map(out))
+        }
+        "abs" if args.len() == 1 => abs(&args[0]),
+        "minOf" | "maxOf" if args.len() >= 2 => {
+            let mut best = &args[0];
+            best.number()?;
+            for arg in &args[1..] {
+                arg.number()?;
+                let order = compare(arg, best)?;
+                if (name == "minOf" && order == Ordering::Less)
+                    || (name == "maxOf" && order == Ordering::Greater)
+                {
+                    best = arg;
+                }
+            }
+            Ok(best.clone())
+        }
+        _ if types::record(name) => types::construct(name, args),
+        _ => Err(Fault::ty(&format!("wrong argument count for {name}"))),
+    }
+}
+
+fn method(v: &J, name: &str, args: &[J]) -> Res<J> {
+    match (name, args.len()) {
+        ("toString", 0) => return Ok(J::Str(v.display())),
+        ("isEmpty" | "isNotEmpty", 0) => {
+            let empty = match v {
+                J::List(xs) => xs.is_empty(),
+                J::Str(s) => s.is_empty(),
+                J::Map(m) => m.is_empty(),
+                _ => return Err(Fault::ty("expected List, Map or String")),
+            };
+            return Ok(J::Bool(empty == (name == "isEmpty")));
+        }
+        ("contains", 1) => {
+            return Ok(J::Bool(match v {
+                J::List(xs) => xs.contains(&args[0]),
+                J::Str(s) => s.contains(args[0].string()?),
+                J::Map(m) => m.get(args[0].string()?).is_some(),
+                _ => return Err(Fault::ty("expected List, Map or String")),
+            }));
+        }
+        ("first" | "last", 0) | ("get" | "getOrNull", 1) => {
+            let len = match v {
+                J::Str(s) => s.chars().count(),
+                J::List(xs) => xs.len(),
+                _ => return Err(Fault::ty("expected List or String")),
+            };
+            let key = if !args.is_empty() {
+                args[0].int()?
+            } else if name == "first" {
+                0
+            } else {
+                len as i64 - 1
+            };
+            return index(v, &J::Int(key), name == "getOrNull");
+        }
+        _ => (),
+    }
+    match (v, name, args.len()) {
+        (J::List(xs), _, _) => list_method(xs, name, args),
+        (J::Str(s), _, _) => string_method(s, name, args),
+        (_, "abs", 0) => abs(v),
+        (_, "coerceIn", 2) => {
+            v.number()?;
+            args[0].number()?;
+            args[1].number()?;
+            if compare(&args[0], &args[1])? == Ordering::Greater {
+                return Err(Fault::ty("coerceIn minimum must not exceed maximum"));
+            }
+            if compare(v, &args[0])? == Ordering::Less {
+                return Ok(args[0].clone());
+            }
+            if compare(v, &args[1])? == Ordering::Greater {
+                return Ok(args[1].clone());
+            }
+            Ok(v.clone())
+        }
+        _ => Err(Fault::ty(&format!("no matching method '{name}'"))),
+    }
+}
+
+fn list_method(xs: &[J], name: &str, args: &[J]) -> Res<J> {
+    match (name, args.len()) {
+        ("joinToString", 0 | 1) => {
+            let sep = if args.is_empty() { ", " } else { args[0].string()? };
+            let parts: Vec<String> = xs.iter().map(|x| x.display()).collect();
+            Ok(J::Str(parts.join(sep)))
+        }
+        ("distinct", 0) => {
+            let mut unique = Vec::new();
+            for x in xs {
+                if !unique.contains(x) {
+                    unique.push(x.clone());
+                }
+            }
+            Ok(J::List(unique))
+        }
+        ("reversed", 0) => Ok(J::List(xs.iter().rev().cloned().collect())),
+        ("take" | "drop", 1) => {
+            let count = args[0].int()?;
+            if count < 0 {
+                return Err(Fault::ty("count must be nonnegative"));
+            }
+            let n = (count as usize).min(xs.len());
+            Ok(J::List(if name == "take" {
+                xs[..n].to_vec()
+            } else {
+                xs[n..].to_vec()
+            }))
+        }
+        ("sorted", 0) => {
+            if !xs.iter().all(|v| matches!(v, J::Str(_))) && !xs.iter().all(|v| v.number().is_ok()) {
+                return Err(Fault::ty("sorted requires numbers only or Strings only"));
+            }
+            let mut sorted = xs.to_vec();
+            sorted.sort_by(|x, y| compare(x, y).unwrap_or(Ordering::Equal));
+            Ok(J::List(sorted))
+        }
+        ("sum", 0) => {
+            let mut result = J::Int(0);
+            for x in xs {
+                x.number()?;
+                result = binary("+", &result, x)?;
+            }
+            Ok(result)
+        }
+        _ => Err(Fault::ty(&format!("no matching List method '{name}'"))),
+    }
+}
+
+fn string_method(s: &str, name: &str, args: &[J]) -> Res<J> {
+    match (name, args.len()) {
+        ("trim", 0) => Ok(text(s.trim())),
+        ("lowercase", 0) => Ok(J::Str(s.to_lowercase())),
+        ("uppercase", 0) => Ok(J::Str(s.to_uppercase())),
+        ("toIntOrNull", 0) => Ok(s.trim().parse::<i64>().map(J::Int).unwrap_or(J::Null)),
+        ("toDoubleOrNull", 0) => Ok(match s.trim().parse::<f64>() {
+            Ok(x) if x.is_finite() => J::Float(x),
+            _ => J::Null,
+        }),
+        ("startsWith", 1) => Ok(J::Bool(s.starts_with(args[0].string()?))),
+        ("endsWith", 1) => Ok(J::Bool(s.ends_with(args[0].string()?))),
+        ("replace", 2) => Ok(J::Str(s.replace(args[0].string()?, args[1].string()?))),
+        ("split", 1) => {
+            let sep = args[0].string()?;
+            if sep.is_empty() {
+                return Err(Fault::ty("split separator must be nonempty"));
+            }
+            Ok(J::List(s.split(sep).map(|piece| text(piece)).collect()))
+        }
+        ("substring", 1 | 2) => {
+            let n = s.chars().count() as i64;
+            let start = args[0].int()?;
+            let end = if args.len() == 2 { args[1].int()? } else { n };
+            if start < 0 || start > end || end > n {
+                return Err(Fault::ty("invalid substring bounds"));
+            }
+            Ok(J::Str(
+                s.chars()
+                    .skip(start as usize)
+                    .take((end - start) as usize)
+                    .collect(),
+            ))
+        }
+        _ => Err(Fault::ty(&format!("no matching String method '{name}'"))),
+    }
+}

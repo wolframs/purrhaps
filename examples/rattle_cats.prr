@@ -1,0 +1,15 @@
+// The box is under observation. The cat objects to the premise.
+perhaps occupant: String = "kitty"
+print("First witness:", occupant.owner)
+
+fun testify() {
+    val witness = sample(occupant)
+    if (witness ~= "cat") print("🐈‍⬛", witness, "in the box. Witness:", occupant.owner)
+}
+
+testify()
+testify()
+maybe verdict: String ?= DecisionInput("Who owns the box?", ["the cat", "the human"], occupant)
+val ruling = sample(verdict)
+print("The court finds for", ruling!!, "by", ruling.resolution.strategy)
+print("Confidence:", ruling.confidence, "Last witness:", occupant.owner)

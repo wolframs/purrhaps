@@ -1,0 +1,493 @@
+//! Handwritten Pratt parser. A recipe can keep an expression index without
+//! copying a subtree or borrowing the interpreter that will eventually read it.
+use crate::data::read_string;
+use crate::{Fault, Res};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Id,
+    Number,
+    Quoted,
+    Symbol,
+    End,
+}
+
+#[derive(Clone)]
+struct Token {
+    kind: Kind,
+    word: String,
+    line: usize,
+    column: usize,
+}
+
+fn lex(source: &str) -> Res<Vec<Token>> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut tokens = Vec::new();
+    let mut pos = 0;
+    let mut line = 1;
+    let mut base = 0;
+    while pos < chars.len() {
+        let start = pos;
+        let column = start - base + 1;
+        let c = chars[start];
+        if c == '/' && chars.get(start + 1) == Some(&'/') {
+            while pos < chars.len() && chars[pos] != '\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if c != '\n' && c.is_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if c == '"' {
+            let value = read_string(&chars, &mut pos).ok_or_else(|| {
+                Fault::new("SyntaxError", "invalid string escape or unterminated string").at(line)
+            })?;
+            tokens.push(Token {
+                kind: Kind::Quoted,
+                word: value,
+                line,
+                column,
+            });
+            continue;
+        }
+        pos += 1;
+        let kind = if c.is_ascii_alphabetic() || c == '_' {
+            while pos < chars.len() && (chars[pos].is_ascii_alphanumeric() || chars[pos] == '_') {
+                pos += 1;
+            }
+            Kind::Id
+        } else if c.is_ascii_digit() {
+            while pos < chars.len() && chars[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos + 1 < chars.len() && chars[pos] == '.' && chars[pos + 1].is_ascii_digit() {
+                pos += 1;
+                while pos < chars.len() && chars[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+            }
+            Kind::Number
+        } else {
+            let next = chars.get(pos).copied().unwrap_or('\0');
+            match (c, next) {
+                ('?', '!') if chars.get(pos + 1) == Some(&'=') => pos += 2,
+                ('?' | '~' | '=' | '!' | '<' | '>', '=') | ('!', '!') | ('&', '&') | ('|', '|') => {
+                    pos += 1
+                }
+                _ if "[]{}(),.:;=+*/%<>!?-\n".contains(c) => (),
+                _ => {
+                    return Err(Fault::new(
+                        "SyntaxError",
+                        &format!("line {line}:{column}: unexpected character {c:?}"),
+                    ));
+                }
+            }
+            Kind::Symbol
+        };
+        let word = chars[start..pos].iter().copied().collect();
+        tokens.push(Token {
+            kind,
+            word,
+            line,
+            column,
+        });
+        if c == '\n' {
+            line += 1;
+            base = pos;
+        }
+    }
+    tokens.push(Token {
+        kind: Kind::End,
+        word: "<eof>".to_string(),
+        line,
+        column: pos - base + 1,
+    });
+    Ok(tokens)
+}
+
+#[derive(Clone, Default)]
+pub struct Type {
+    pub name: String,
+    pub args: Vec<Type>,
+    pub nullable: bool,
+}
+
+impl Type {
+    pub fn named(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            args: Vec::new(),
+            nullable: false,
+        }
+    }
+
+    pub fn canonical(&self) -> String {
+        let mut s = self.name.clone();
+        if !self.args.is_empty() {
+            let args: Vec<String> = self.args.iter().map(|t| t.canonical()).collect();
+            s.push('<');
+            s.push_str(&args.join(","));
+            s.push('>');
+        }
+        if self.nullable {
+            s.push('?');
+        }
+        s
+    }
+}
+
+pub type Id = usize;
+pub struct Expr {
+    pub line: usize,
+    pub form: Form,
+}
+pub enum Form {
+    Number(String),
+    Quoted(String),
+    Constant(String),
+    Name(String),
+    Unary(String, Id),
+    Binary(String, Id, Id),
+    List(Vec<Id>),
+    Index(Id, Id),
+    Attribute(Id, String),
+    Collapse(Id),
+    Call(Id, Vec<Id>),
+}
+
+pub type Body = Vec<Stmt>;
+pub struct Stmt {
+    pub line: usize,
+    pub action: Action,
+}
+pub enum Action {
+    Declare(String, String, Type, Id),
+    Function(String, Vec<(String, Type)>, Type, Body),
+    If(Id, Body, Body),
+    With(String, Id, Body),
+    Return(Id),
+    Eval(Id),
+}
+
+pub struct Program {
+    pub exprs: Vec<Expr>,
+    pub body: Body,
+}
+
+pub fn parse(source: &str) -> Res<Program> {
+    let mut p = Parser {
+        tokens: lex(source)?,
+        i: 0,
+        exprs: Vec::new(),
+        depth: 0,
+    };
+    let body = p.program("<eof>")?;
+    Ok(Program { exprs: p.exprs, body })
+}
+
+fn precedence(op: &str) -> u8 {
+    match op {
+        "||" => 1,
+        "&&" => 2,
+        "==" | "!=" | "~=" | "?!=" => 3,
+        "<" | ">" | "<=" | ">=" | "to" => 4,
+        "+" | "-" => 5,
+        "*" | "/" | "%" => 6,
+        _ => 0,
+    }
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    i: usize,
+    exprs: Vec<Expr>,
+    depth: usize,
+}
+
+impl Parser {
+    fn token(&self) -> &Token {
+        &self.tokens[self.i]
+    }
+    // A quoted operator or keyword must never be treated as syntax.
+    fn word(&self) -> &str {
+        if self.token().kind == Kind::Quoted {
+            ""
+        } else {
+            &self.token().word
+        }
+    }
+    fn error(&self, msg: &str) -> Fault {
+        let t = self.token();
+        Fault::new("SyntaxError", &format!("line {}:{}: {msg}", t.line, t.column))
+    }
+    fn eat(&mut self, word: &str) -> bool {
+        if self.word() == word {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, word: &str) -> Res<()> {
+        if self.eat(word) {
+            Ok(())
+        } else {
+            Err(self.error(&format!("expected '{word}'")))
+        }
+    }
+    fn identifier(&mut self) -> Res<String> {
+        if self.token().kind != Kind::Id {
+            return Err(self.error("expected an identifier"));
+        }
+        self.i += 1;
+        Ok(self.tokens[self.i - 1].word.clone())
+    }
+    fn skip(&mut self) {
+        while self.eat("\n") || self.eat(";") {}
+    }
+    fn enter(&mut self) -> Res<()> {
+        if self.depth >= 128 {
+            return Err(self.error("nesting limit exceeded"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+    fn program(&mut self, end: &str) -> Res<Body> {
+        let mut body = Vec::new();
+        self.skip();
+        while self.word() != end {
+            if self.token().kind == Kind::End {
+                return Err(self.error("expected '}'"));
+            }
+            body.push(self.statement()?);
+            if self.word() != end && !matches!(self.word(), "\n" | ";" | "<eof>") {
+                return Err(self.error("expected a newline or ';' between statements"));
+            }
+            self.skip();
+        }
+        Ok(body)
+    }
+    fn block(&mut self) -> Res<Body> {
+        self.expect("{")?;
+        let body = self.program("}")?;
+        self.expect("}")?;
+        Ok(body)
+    }
+    fn arm(&mut self) -> Res<Body> {
+        if self.word() == "{" {
+            self.block()
+        } else {
+            Ok(vec![self.statement()?])
+        }
+    }
+    fn annotation(&mut self) -> Res<Type> {
+        if self.eat(":") {
+            self.typ()
+        } else {
+            Ok(Type::default())
+        }
+    }
+    fn typ(&mut self) -> Res<Type> {
+        self.enter()?;
+        let name = self.identifier()?;
+        let mut t = Type::named(match name.as_str() {
+            "Boolean" => "Bool",
+            "Long" => "Int",
+            "Double" => "Float",
+            _ => &name,
+        });
+        if self.eat("<") {
+            loop {
+                t.args.push(self.typ()?);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            if self.word() == ">=" {
+                self.leave_equals();
+            } else {
+                self.expect(">")?;
+            }
+        }
+        // Int?=null is a nullable assignment. Only a separated ?= escalates.
+        let prev = &self.tokens[self.i - 1];
+        if self.word() == "?=" && self.token().column == prev.column + prev.word.len() {
+            self.leave_equals();
+            t.nullable = true;
+        } else {
+            t.nullable = self.eat("?");
+        }
+        self.depth -= 1;
+        Ok(t)
+    }
+    fn leave_equals(&mut self) {
+        self.tokens[self.i].column += 1;
+        self.tokens[self.i].word = "=".to_string();
+    }
+    fn parenthesized(&mut self) -> Res<Id> {
+        self.expect("(")?;
+        let id = self.expr(1)?;
+        self.expect(")")?;
+        Ok(id)
+    }
+    fn statement(&mut self) -> Res<Stmt> {
+        self.enter()?;
+        let line = self.token().line;
+        let action = match self.word() {
+            "val" | "maybe" | "perhaps" | "definitely" => {
+                let mut mode = self.identifier()?;
+                let name = self.identifier()?;
+                let typ = self.annotation()?;
+                if self.word() == "?=" {
+                    if mode != "maybe" {
+                        return Err(self.error("only maybe declarations accept ?="));
+                    }
+                    self.i += 1;
+                    mode = "escalate".to_string();
+                } else {
+                    self.expect("=")?;
+                }
+                Action::Declare(mode, name, typ, self.expr(1)?)
+            }
+            "fun" => {
+                self.i += 1;
+                let name = self.identifier()?;
+                self.expect("(")?;
+                let mut params = Vec::new();
+                while self.word() != ")" {
+                    params.push((self.identifier()?, self.annotation()?));
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.expect(")")?;
+                Action::Function(name, params, self.annotation()?, self.block()?)
+            }
+            "if" => {
+                self.i += 1;
+                let cond = self.parenthesized()?;
+                let yes = self.arm()?;
+                let saved = self.i;
+                self.skip();
+                let no = if self.eat("else") {
+                    self.arm()?
+                } else {
+                    self.i = saved;
+                    Vec::new()
+                };
+                Action::If(cond, yes, no)
+            }
+            "with" => {
+                self.i += 1;
+                if !matches!(self.word(), "temperature" | "model") {
+                    return Err(self.error("expected 'temperature' or 'model' after 'with'"));
+                }
+                Action::With(self.identifier()?, self.parenthesized()?, self.block()?)
+            }
+            "return" => {
+                self.i += 1;
+                Action::Return(self.expr(1)?)
+            }
+            _ => Action::Eval(self.expr(1)?),
+        };
+        self.depth -= 1;
+        Ok(Stmt { line, action })
+    }
+    fn args(&mut self, end: &str) -> Res<Vec<Id>> {
+        let mut args = Vec::new();
+        while self.word() != end {
+            args.push(self.expr(1)?);
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(end)?;
+        Ok(args)
+    }
+    fn add(&mut self, line: usize, form: Form) -> Id {
+        self.exprs.push(Expr { line, form });
+        self.exprs.len() - 1
+    }
+    fn expr(&mut self, min: u8) -> Res<Id> {
+        self.enter()?;
+        let t = self.token().clone();
+        if t.kind == Kind::End {
+            return Err(self.error("unexpected end of file"));
+        }
+        self.i += 1;
+        let line = t.line;
+        let mut left = if t.word == "(" && t.kind == Kind::Symbol {
+            let id = self.expr(1)?;
+            self.expect(")")?;
+            id
+        } else {
+            let form = match t.kind {
+                Kind::Number => Form::Number(t.word),
+                Kind::Quoted => Form::Quoted(t.word),
+                Kind::Id if matches!(t.word.as_str(), "true" | "false" | "null") => {
+                    Form::Constant(t.word)
+                }
+                Kind::Id => Form::Name(t.word),
+                _ if t.word == "[" => Form::List(self.args("]")?),
+                _ if t.word == "-" || t.word == "!" => Form::Unary(t.word, self.expr(7)?),
+                _ => {
+                    return Err(Fault::new(
+                        "SyntaxError",
+                        &format!("line {line}:{}: expected expression", t.column),
+                    ));
+                }
+            };
+            self.add(line, form)
+        };
+        loop {
+            let form = if self.eat("!!") {
+                Form::Collapse(left)
+            } else if self.eat(".") {
+                Form::Attribute(left, self.identifier()?)
+            } else if self.eat("[") {
+                let index = self.expr(1)?;
+                self.expect("]")?;
+                Form::Index(left, index)
+            } else if self.eat("(") {
+                Form::Call(left, self.args(")")?)
+            } else {
+                let prec = precedence(self.word());
+                if prec < min {
+                    break;
+                }
+                let op = self.word().to_string();
+                self.i += 1;
+                Form::Binary(op, left, self.expr(prec + 1)?)
+            };
+            left = self.add(line, form);
+        }
+        self.depth -= 1;
+        Ok(left)
+    }
+}
+
+impl Expr {
+    pub fn is_min_magnitude(&self) -> bool {
+        matches!(&self.form,Form::Number(n) if n.trim_start_matches('0') == "9223372036854775808")
+    }
+
+    pub fn literal(&self) -> Res<crate::J> {
+        use crate::J;
+        match &self.form {
+            Form::Quoted(s) => Ok(J::Str(s.clone())),
+            Form::Constant(s) if s == "null" => Ok(J::Null),
+            Form::Constant(s) => Ok(J::Bool(s == "true")),
+            Form::Number(n) if n.contains('.') => match n.parse::<f64>() {
+                Ok(x) if x.is_finite() => Ok(J::Float(x)),
+                _ => Err(Fault::ty("Float literal must be finite")),
+            },
+            Form::Number(n) => n
+                .parse::<i64>()
+                .map(J::Int)
+                .map_err(|_| Fault::ty("Int literal must fit signed 64-bit")),
+            _ => Err(Fault::ty("expected literal")),
+        }
+    }
+}

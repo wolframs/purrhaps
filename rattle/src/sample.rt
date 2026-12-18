@@ -1,0 +1,95 @@
+use crate::{Fault, J, Res, policy, text};
+
+#[derive(Clone)]
+pub struct Sample {
+    pub data: J,
+    pub confidence: f64,
+    pub gate: f64,
+    pub reason: Option<String>,
+    pub citations: Vec<J>,
+    pub decision: J,
+    pub resolution: J,
+    pub history_gate: f64,
+}
+
+impl Sample {
+    pub fn plain(data: J) -> Self {
+        Self {
+            data,
+            confidence: 1.0,
+            gate: 1.0,
+            reason: None,
+            citations: Vec::new(),
+            decision: J::Null,
+            resolution: J::Null,
+            history_gate: 1.0,
+        }
+    }
+
+    pub fn derived(data: J, inputs: &[&Sample], reason: Option<String>) -> Self {
+        let mut out = Self::plain(data);
+        let mut reasons = Vec::new();
+        for input in inputs {
+            out.confidence = out.confidence.min(input.confidence);
+            out.gate = out.gate.min(input.gate);
+            if out.decision == J::Null {
+                out.decision = input.decision.clone();
+            }
+            if out.resolution == J::Null {
+                out.resolution = input.resolution.clone();
+                out.history_gate = input.history_gate;
+            }
+            if let Some(s) = &input.reason {
+                reasons.push(s.clone());
+            }
+            for n in &input.citations {
+                if !out.citations.contains(n) {
+                    out.citations.push(n.clone());
+                }
+            }
+        }
+        if policy::may_explain(!reasons.is_empty(), out.decision != J::Null) {
+            out.reason =
+                Some(reason.unwrap_or_else(|| format!("Derived from: {}", reasons.join(" | "))));
+        }
+        out
+    }
+
+    pub fn collapse(&self) -> Res<()> {
+        if self.gate >= 0.8 {
+            return Ok(());
+        }
+        let mut message = format!("confidence {:.2} is below 0.80", self.confidence);
+        if let Some(why) = &self.reason {
+            message.push_str(": ");
+            message.push_str(why);
+        }
+        Err(Fault::new("UncertaintyException", &message))
+    }
+
+    pub fn metadata(&self, name: &str) -> Res<Self> {
+        match name {
+            "confidence" => Ok(Self::plain(J::Float(self.confidence))),
+            "citations" => Ok(Self::plain(J::List(self.citations.clone()))),
+            "because" => match &self.reason {
+                Some(why) if self.decision == J::Null => Ok(Self::plain(text(why))),
+                _ => Err(Fault::new(
+                    "ExplainabilityError",
+                    ".because requires generative evidence without decision evidence, meow",
+                )),
+            },
+            "decision" if self.decision != J::Null => {
+                Ok(Self::derived(self.decision.clone(), &[self], None))
+            }
+            "resolution" if self.resolution != J::Null => {
+                let mut history = Self::derived(self.resolution.clone(), &[self], None);
+                history.decision = self.resolution.field("decision");
+                history.reason = None;
+                history.gate = self.gate.min(self.history_gate);
+                Ok(history)
+            }
+            "decision" => Err(Fault::ty(".decision requires decision evidence")),
+            _ => Err(Fault::ty(".resolution requires escalation evidence")),
+        }
+    }
+}

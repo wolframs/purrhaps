@@ -1,0 +1,24 @@
+//! Small, total decisions at the boundary between evidence and action.
+#![dialect(Rattle)]
+
+#[total]
+pub fn may_explain(generative: bool, decision: bool) -> bool
+    ensures { result ≡ (generative && not decision) }
+{
+    generative && !decision
+}
+
+#[total]
+pub fn reserve(used: usize, limit: usize) -> Option<usize>
+    ensures { result ≡ cond (ltb used limit) (Some (used + 1)) None }
+{
+    if used < limit { Some(used + 1) } else { None }
+}
+
+// Both the reported answer and the evidence it consumed must pass.
+#[total]
+pub fn accepts(answer_passes: bool, input_passes: bool) -> bool
+    ensures { result ≡ (answer_passes && input_passes) }
+{
+    answer_passes && input_passes
+}
