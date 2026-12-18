@@ -110,15 +110,13 @@ not an inferred explanation or a guarantee of calibrated probabilities.
 This release supplies the data handling needed for model requests and replies.
 It does not reproduce Kotlin's entire standard library. Remaining major areas:
 
-- First-class functions and lambdas, then `map`, `filter`, `fold`, grouping and
-  sequences with explicit rules for lazy model calls.
-- Real sets, mutable collections, ranges and iteration.
-- User-defined records and sealed results, schema descriptions, tool calls,
+- Higher-order `map`, `filter`, `fold`, grouping and sequences with explicit
+  rules for lazy model calls. Rattle already supports lambdas and list iteration.
+- Real sets, mutable collections and ranges.
+- User-defined JSON records and sealed results, schema descriptions, tool calls,
   multimodal content, provider error/refusal/abstention outcomes and streaming.
-- Regex, dates/durations, files, networking and async execution with explicit
-  effect boundaries.
-- Distinct fixed-width primitives, static type checking, and ergonomic nullable
-  operations.
+- Regex, dates/durations, file I/O, networking and asynchronous I/O.
+- Distinct fixed-width primitives and ergonomic nullable operations.
 
 Decision abstention is currently an explicit option such as `"escalate"`, or a
 low-confidence collapse failure. It is not inferred from scores. None of these

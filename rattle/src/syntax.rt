@@ -73,9 +73,11 @@ fn lex(source: &str) -> Res<Vec<Token>> {
             let next = chars.get(pos).copied().unwrap_or('\0');
             match (c, next) {
                 ('?', '!') if chars.get(pos + 1) == Some(&'=') => pos += 2,
-                ('?' | '~' | '=' | '!' | '<' | '>', '=') | ('!', '!') | ('&', '&') | ('|', '|') => {
-                    pos += 1
-                }
+                ('?' | '~' | '=' | '!' | '<' | '>', '=')
+                | ('-', '>')
+                | ('!', '!')
+                | ('&', '&')
+                | ('|', '|') => pos += 1,
                 _ if "[]{}(),.:;=+*/%<>!?-\n".contains(c) => (),
                 _ => {
                     return Err(Fault::new(
@@ -107,7 +109,7 @@ fn lex(source: &str) -> Res<Vec<Token>> {
     Ok(tokens)
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Type {
     pub name: String,
     pub args: Vec<Type>,
@@ -139,10 +141,12 @@ impl Type {
 }
 
 pub type Id = usize;
+#[derive(Clone)]
 pub struct Expr {
     pub line: usize,
     pub form: Form,
 }
+#[derive(Clone)]
 pub enum Form {
     Number(String),
     Quoted(String),
@@ -155,15 +159,24 @@ pub enum Form {
     Attribute(Id, String),
     Collapse(Id),
     Call(Id, Vec<Id>),
+    Lambda(Vec<(String, Type)>, Body),
 }
 
 pub type Body = Vec<Stmt>;
+#[derive(Clone)]
 pub struct Stmt {
     pub line: usize,
     pub action: Action,
 }
+#[derive(Clone)]
 pub enum Action {
     Declare(String, String, Type, Id),
+    Assign(String, Id),
+    While(Id, Body),
+    For(String, Id, Body),
+    Class(String, Vec<(String, Type)>, Body),
+    Throw(Id),
+    Try(Body, String, Body),
     Function(String, Vec<(String, Type)>, Type, Body),
     If(Id, Body, Body),
     With(String, Id, Body),
@@ -176,15 +189,10 @@ pub struct Program {
     pub body: Body,
 }
 
+pub mod input;
+
 pub fn parse(source: &str) -> Res<Program> {
-    let mut p = Parser {
-        tokens: lex(source)?,
-        i: 0,
-        exprs: Vec::new(),
-        depth: 0,
-    };
-    let body = p.program("<eof>")?;
-    Ok(Program { exprs: p.exprs, body })
+    input::chunk(source, 1, 0)
 }
 
 fn precedence(op: &str) -> u8 {
@@ -204,6 +212,7 @@ struct Parser {
     i: usize,
     exprs: Vec<Expr>,
     depth: usize,
+    base: usize,
 }
 
 impl Parser {
@@ -332,11 +341,50 @@ impl Parser {
         self.expect(")")?;
         Ok(id)
     }
+    fn parameters(&mut self, end: &str, fields: bool) -> Res<Vec<(String, Type)>> {
+        let mut params = Vec::new();
+        while self.word() != end {
+            if fields {
+                if self.word() == "var" {
+                    return Err(self.error("class fields are immutable"));
+                }
+                self.eat("val");
+            }
+            params.push((self.identifier()?, self.annotation()?));
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(end)?;
+        Ok(params)
+    }
+    fn lambda(&mut self) -> Res<Form> {
+        self.skip();
+        // An omitted arrow denotes a zero-argument lambda. Look only at the
+        // parameter prefix, so an arrow inside a nested lambda cannot count.
+        let params = if self.word() == "->"
+            || (self.token().kind == Kind::Id
+                && self.tokens[self.i + 1].kind == Kind::Symbol
+                && matches!(self.tokens[self.i + 1].word.as_str(), ":" | "," | "->"))
+        {
+            self.parameters("->", false)?
+        } else {
+            Vec::new()
+        };
+        let mut body = self.program("}")?;
+        self.expect("}")?;
+        if let Some(last) = body.last_mut() {
+            if let Action::Eval(id) = last.action {
+                last.action = Action::Return(id);
+            }
+        }
+        Ok(Form::Lambda(params, body))
+    }
     fn statement(&mut self) -> Res<Stmt> {
         self.enter()?;
         let line = self.token().line;
         let action = match self.word() {
-            "val" | "maybe" | "perhaps" | "definitely" => {
+            "val" | "var" | "maybe" | "perhaps" | "definitely" => {
                 let mut mode = self.identifier()?;
                 let name = self.identifier()?;
                 let typ = self.annotation()?;
@@ -355,15 +403,46 @@ impl Parser {
                 self.i += 1;
                 let name = self.identifier()?;
                 self.expect("(")?;
-                let mut params = Vec::new();
-                while self.word() != ")" {
-                    params.push((self.identifier()?, self.annotation()?));
-                    if !self.eat(",") {
-                        break;
-                    }
-                }
-                self.expect(")")?;
+                let params = self.parameters(")", false)?;
                 Action::Function(name, params, self.annotation()?, self.block()?)
+            }
+            "class" => {
+                self.i += 1;
+                let name = self.identifier()?;
+                self.expect("(")?;
+                let fields = self.parameters(")", true)?;
+                let methods = self.block()?;
+                if methods.iter().any(|m| !matches!(m.action, Action::Function(..))) {
+                    return Err(self.error("class bodies may only contain methods"));
+                }
+                Action::Class(name, fields, methods)
+            }
+            "while" => {
+                self.i += 1;
+                Action::While(self.parenthesized()?, self.arm()?)
+            }
+            "for" => {
+                self.i += 1;
+                self.expect("(")?;
+                let name = self.identifier()?;
+                self.expect("in")?;
+                let list = self.expr(1)?;
+                self.expect(")")?;
+                Action::For(name, list, self.arm()?)
+            }
+            "throw" => {
+                self.i += 1;
+                Action::Throw(self.expr(1)?)
+            }
+            "try" => {
+                self.i += 1;
+                let body = self.block()?;
+                self.skip();
+                self.expect("catch")?;
+                self.expect("(")?;
+                let name = self.identifier()?;
+                self.expect(")")?;
+                Action::Try(body, name, self.block()?)
             }
             "if" => {
                 self.i += 1;
@@ -390,6 +469,14 @@ impl Parser {
                 self.i += 1;
                 Action::Return(self.expr(1)?)
             }
+            _ if self.token().kind == Kind::Id
+                && self.tokens[self.i + 1].word == "="
+                && self.tokens[self.i + 1].kind == Kind::Symbol =>
+            {
+                let name = self.identifier()?;
+                self.i += 1;
+                Action::Assign(name, self.expr(1)?)
+            }
             _ => Action::Eval(self.expr(1)?),
         };
         self.depth -= 1;
@@ -408,7 +495,7 @@ impl Parser {
     }
     fn add(&mut self, line: usize, form: Form) -> Id {
         self.exprs.push(Expr { line, form });
-        self.exprs.len() - 1
+        self.base + self.exprs.len() - 1
     }
     fn expr(&mut self, min: u8) -> Res<Id> {
         self.enter()?;
@@ -430,6 +517,7 @@ impl Parser {
                     Form::Constant(t.word)
                 }
                 Kind::Id => Form::Name(t.word),
+                _ if t.word == "{" => self.lambda()?,
                 _ if t.word == "[" => Form::List(self.args("]")?),
                 _ if t.word == "-" || t.word == "!" => Form::Unary(t.word, self.expr(7)?),
                 _ => {

@@ -18,6 +18,9 @@ def main(argv=None, *, rattle=False):
     parser.add_argument("--version", action="version", version=f"Purrhaps {__version__}")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="parse only; never call the oracle")
+    if rattle:
+        mode.add_argument("--types", action="store_true", help="infer types without running the program")
+        mode.add_argument("--repl", action="store_true", help="start an interactive Rattle session")
     mode.add_argument("--emit-rust", type=Path, metavar="DIRECTORY", help="transpile into a new native Rust Cargo project")
     parser.add_argument("--seed", type=int, default=0, help="seed for the offline demo and random escalation terminal")
     parser.add_argument("--oracle-command", help="JSON oracle command, split into arguments without a shell")
@@ -31,6 +34,8 @@ def main(argv=None, *, rattle=False):
     parser.add_argument("--max-calls", type=int, default=None, help="maximum oracle calls (overrides project budget)")
     parser.add_argument("--stats", action="store_true", help="report oracle call count on stderr")
     options = parser.parse_args(argv)
+    if rattle and options.repl and options.file is not None:
+        parser.error("--repl does not take a source file")
     if options.timeout is not None and (not math.isfinite(options.timeout) or not 0 < options.timeout <= 86400):
         parser.error("timeout must be finite, positive and at most 86400 seconds")
     if options.max_calls is not None and options.max_calls < 1:
@@ -54,6 +59,9 @@ def main(argv=None, *, rattle=False):
             if project is None:
                 raise ConfigurationError("--decision-model requires a project manifest")
             project.route(options.decision_model, "decision")
+        if rattle and options.repl:
+            from .rattle import run
+            return run("", project, options)
         if options.file is None:
             if project is None or "entry" not in project.data["project"]:
                 raise ConfigurationError("supply a source file or configure a project entry")

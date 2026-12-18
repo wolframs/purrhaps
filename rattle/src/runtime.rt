@@ -3,9 +3,11 @@
 use crate::oracle::Oracles;
 use crate::sample::Sample;
 use crate::stdlib::{self, Op};
-use crate::syntax::{Action, Body, Expr, Form, Id, Program, Stmt, Type};
+use crate::syntax::{Action, Expr, Form, Id, Stmt, Type};
 use crate::{Fault, J, Res, send, text, types};
 use std::rc::Rc;
+
+mod worker;
 
 type Scope = usize;
 
@@ -13,6 +15,10 @@ type Scope = usize;
 enum Value {
     Ready(Rc<Sample>),
     Lazy(usize),
+    Callable(Rc<Action>, Scope),
+    Instance(String, Scope),
+    Task(Rc<std::cell::RefCell<worker::Task>>),
+    Blocked,
 }
 
 impl Value {
@@ -22,15 +28,18 @@ impl Value {
 }
 
 #[derive(Clone)]
-enum Binding<'a> {
+enum Binding {
     Data(Value),
-    Function(&'a Action, Scope),
+    Variable(Value, Type),
 }
 
-struct Env<'a> {
+#[derive(Clone)]
+struct Env {
     parent: Option<Scope>,
     label: String,
-    names: Vec<(String, Binding<'a>)>,
+    names: Vec<(String, Binding)>,
+    lazy_start: usize,
+    cached: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -41,40 +50,54 @@ enum Recipe {
     Apply(Op, Vec<Value>),
 }
 
+#[derive(Clone)]
 struct Lazy {
     recipe: Recipe,
-    owner: Option<Scope>,
+    owner: Option<String>,
     cache: Option<Vec<(Scope, Rc<Sample>)>>,
 }
 
-pub struct Runtime<'a> {
-    exprs: &'a [Expr],
-    envs: Vec<Env<'a>>,
+pub struct Runtime {
+    exprs: Vec<Rc<Expr>>,
+    envs: Vec<Env>,
     lazy: Vec<Lazy>,
     pub oracles: Oracles,
     depth: usize,
     host: bool,
+    worker: bool,
+    serial: usize,
+    captures: usize,
 }
 
-impl<'a> Runtime<'a> {
-    pub fn new(program: &'a Program, config: J, host: bool) -> Res<Self> {
+impl Runtime {
+    pub fn new(exprs: Vec<Expr>, config: J, host: bool) -> Res<Self> {
         let this = Value::plain(object!("self" => text("purrhaps")));
         let module = Env {
+            cached: Vec::new(),
+            lazy_start: 0,
             parent: None,
             label: "module".to_string(),
             names: vec![("this".to_string(), Binding::Data(this))],
         };
         Ok(Self {
-            exprs: &program.exprs,
+            exprs: exprs.into_iter().map(Rc::new).collect(),
             envs: vec![module],
             lazy: Vec::new(),
             oracles: Oracles::new(config)?,
             depth: 0,
             host,
+            worker: false,
+            serial: 0,
+            captures: 0,
         })
     }
 
-    pub fn run(&mut self, body: &'a Body) -> Res<()> {
+    // Appended programs use expression IDs relative to the combined arena.
+    pub fn append(&mut self, exprs: Vec<Expr>) {
+        self.exprs.extend(exprs.into_iter().map(Rc::new));
+    }
+
+    pub fn run(&mut self, body: &[Stmt]) -> Res<()> {
         if self.block(body, 0)?.is_some() {
             return Err(Fault::new(
                 "PurrhapsError",
@@ -97,15 +120,18 @@ impl<'a> Runtime<'a> {
 
     fn child(&mut self, parent: Scope, name: &str) -> Scope {
         let id = self.envs.len();
+        self.serial += 1;
         self.envs.push(Env {
+            cached: Vec::new(),
+            lazy_start: self.lazy.len(),
             parent: Some(parent),
-            label: format!("{name}#{id}"),
+            label: format!("{name}#{}", self.serial),
             names: Vec::new(),
         });
         id
     }
 
-    fn define(&mut self, scope: Scope, name: &str, value: Binding<'a>) -> Res<()> {
+    fn define(&mut self, scope: Scope, name: &str, value: Binding) -> Res<()> {
         let names = &mut self.envs[scope].names;
         if names.iter().any(|(k, _)| k == name) {
             return Err(Fault::new(
@@ -117,17 +143,61 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    fn lookup(&self, scope: Scope, name: &str) -> Res<Binding<'a>> {
+    fn locate(&self, scope: Scope, name: &str) -> Res<(Scope, usize)> {
         let mut current = Some(scope);
         while let Some(i) = current {
-            for (key, binding) in &self.envs[i].names {
+            for (slot, (key, _)) in self.envs[i].names.iter().enumerate() {
                 if key == name {
-                    return Ok(binding.clone());
+                    return Ok((i, slot));
                 }
             }
             current = self.envs[i].parent;
         }
         Err(Fault::new("NameError", &format!("unknown name '{name}'")))
+    }
+
+    fn lookup(&self, scope: Scope, name: &str) -> Res<Value> {
+        let (i, slot) = self.locate(scope, name)?;
+        match &self.envs[i].names[slot].1 {
+            Binding::Data(v) | Binding::Variable(v, _) => v.available(),
+        }
+    }
+
+    fn assign(&mut self, scope: Scope, name: &str, id: Id) -> Res<()> {
+        let (i, slot) = self.locate(scope, name)?;
+        let typ = match &self.envs[i].names[slot].1 {
+            Binding::Variable(_, typ) => typ.clone(),
+            _ => return Err(Fault::ty(&format!("'{name}' is immutable"))),
+        };
+        let v = self.eval(id, scope)?;
+        let checked = self.typed(i, v, &typ)?;
+        if matches!(
+            checked,
+            Value::Lazy(_) | Value::Callable(..) | Value::Instance(..)
+        ) {
+            self.captures += 1;
+        }
+        self.envs[i].names[slot].1 = Binding::Variable(checked, typ);
+        Ok(())
+    }
+
+    // Ordinary iterations can discard the entire arena suffix, including
+    // helper calls. A stored closure, instance or recipe may still refer to it.
+    fn reclaim(&mut self, envs: usize, lazy: usize, captures: usize) {
+        if self.captures != captures {
+            return;
+        }
+        for i in envs..self.envs.len() {
+            for id in &self.envs[i].cached {
+                if *id < lazy {
+                    if let Some(cache) = &mut self.lazy[*id].cache {
+                        cache.retain(|(reader, _)| *reader != i);
+                    }
+                }
+            }
+        }
+        self.envs.truncate(envs);
+        self.lazy.truncate(lazy);
     }
 
     fn defer(&mut self, recipe: Recipe, cached: bool) -> Value {
@@ -140,22 +210,42 @@ impl<'a> Runtime<'a> {
         Value::Lazy(id)
     }
 
-    fn typed(&mut self, value: Value, typ: &Type) -> Res<Value> {
-        if let Value::Ready(s) = &value {
-            types::check(&s.data, typ)?;
-            Ok(value)
-        } else {
-            Ok(self.defer(Recipe::Assert(value, typ.clone()), false))
+    fn typed(&mut self, scope: Scope, value: Value, typ: &Type) -> Res<Value> {
+        // A missing instance is represented by JSON null. Resolve class
+        // names at the annotation's lexical scope before the JSON checker.
+        if typ.nullable
+            && typ.args.is_empty()
+            && matches!(&value, Value::Ready(s) if s.data == J::Null)
+            && (matches!(typ.name.as_str(), "Function" | "Task")
+                || matches!(self.lookup(scope, &typ.name), Ok(Value::Callable(action,_))
+                    if matches!(action.as_ref(), Action::Class(name, ..) if name == &typ.name)))
+        {
+            return Ok(value);
         }
+        match &value {
+            Value::Ready(s) => types::check(&s.data, typ)?,
+            Value::Lazy(_) => return Ok(self.defer(Recipe::Assert(value, typ.clone()), false)),
+            Value::Task(_) => types::nominal("Task", typ)?,
+            Value::Blocked => return value.available(),
+            Value::Callable(..) => types::nominal("Function", typ)?,
+            Value::Instance(name, _) => types::nominal(name, typ)?,
+        }
+        Ok(value)
     }
 
     fn force(&mut self, value: &Value, reader: Scope) -> Res<Rc<Sample>> {
         let id = match value {
             Value::Ready(s) => return Ok(s.clone()),
+            Value::Lazy(_) | Value::Blocked if self.worker => {
+                return Err(Fault::new("AsyncError", "async requires deterministic inputs"));
+            }
+            Value::Task(_) | Value::Blocked => return Err(Fault::ty("use await(task) to read a task")),
             Value::Lazy(id) => *id,
+            Value::Callable(..) => return Err(Fault::ty("functions must be called")),
+            Value::Instance(name, _) => return Err(Fault::ty(&format!("{name} is not JSON data"))),
         };
         let lazy = &mut self.lazy[id];
-        lazy.owner = Some(reader);
+        lazy.owner = Some(self.envs[reader].label.clone());
         if let Some(cache) = &lazy.cache {
             for (scope, s) in cache {
                 if *scope == reader {
@@ -170,6 +260,10 @@ impl<'a> Runtime<'a> {
         let s = answer?;
         if let Some(cache) = &mut self.lazy[id].cache {
             cache.push((reader, s.clone()));
+            // Only older recipes can survive discarding the reader's arena suffix.
+            if id < self.envs[reader].lazy_start {
+                self.envs[reader].cached.push(id);
+            }
         }
         Ok(s)
     }
@@ -216,7 +310,7 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    fn block(&mut self, body: &'a Body, scope: Scope) -> Res<Option<Value>> {
+    fn block(&mut self, body: &[Stmt], scope: Scope) -> Res<Option<Value>> {
         for stmt in body {
             let flow = self.statement(stmt, scope).map_err(|e| e.at(stmt.line))?;
             if flow.is_some() {
@@ -226,41 +320,110 @@ impl<'a> Runtime<'a> {
         Ok(None)
     }
 
-    fn statement(&mut self, stmt: &'a Stmt, scope: Scope) -> Res<Option<Value>> {
+    fn condition(&mut self, id: Id, scope: Scope) -> Res<bool> {
+        let v = self.eval(id, scope)?;
+        let cond = self.force(&v, scope)?;
+        cond.collapse()?;
+        match cond.data {
+            J::Bool(b) => Ok(b),
+            _ => Err(Fault::ty("expected Bool")),
+        }
+    }
+
+    fn parameters(params: &[(String, Type)]) -> Res<()> {
+        for (i, (key, _)) in params.iter().enumerate() {
+            if params[..i].iter().any(|(other, _)| key == other) {
+                return Err(Fault::new("NameError", "duplicate function parameter"));
+            }
+        }
+        Ok(())
+    }
+
+    fn statement(&mut self, stmt: &Stmt, scope: Scope) -> Res<Option<Value>> {
         match &stmt.action {
             Action::Declare(mode, name, typ, id) => {
-                let v = if mode == "val" {
+                let v = if mode == "val" || mode == "var" {
                     let value = self.eval(*id, scope)?;
-                    self.typed(value, typ)?
+                    self.typed(scope, value, typ)?
                 } else {
                     self.defer(
                         Recipe::Read(mode.clone(), scope, *id, typ.clone(), stmt.line),
                         mode == "perhaps",
                     )
                 };
-                self.define(scope, name, Binding::Data(v))?;
+                let binding = if mode == "var" {
+                    Binding::Variable(v, typ.clone())
+                } else {
+                    Binding::Data(v)
+                };
+                self.define(scope, name, binding)?;
             }
-            Action::Function(name, params, _, _) => {
-                for (i, (key, _)) in params.iter().enumerate() {
-                    if params[..i].iter().any(|(other, _)| key == other) {
-                        return Err(Fault::new("NameError", "duplicate function parameter"));
-                    }
+            Action::Assign(name, id) => self.assign(scope, name, *id)?,
+            Action::Function(name, params, _, _) | Action::Class(name, params, _) => {
+                Self::parameters(params)?;
+                if matches!(stmt.action, Action::Class(..)) && params.iter().any(|(k, _)| k == "this") {
+                    return Err(Fault::new("NameError", "this is reserved for the instance"));
                 }
-                self.define(scope, name, Binding::Function(&stmt.action, scope))?;
+                let callable = Value::Callable(Rc::new(stmt.action.clone()), scope);
+                self.define(scope, name, Binding::Data(callable))?;
+            }
+            Action::While(id, body) => loop {
+                let (envs, lazy, captures) = (self.envs.len(), self.lazy.len(), self.captures);
+                if !self.condition(*id, scope)? {
+                    self.reclaim(envs, lazy, captures);
+                    break;
+                }
+                let child = self.child(scope, "while");
+                if let Some(result) = self.block(body, child)? {
+                    return Ok(Some(result));
+                }
+                self.reclaim(envs, lazy, captures);
+            },
+            Action::For(name, id, body) => {
+                let value = self.eval(*id, scope)?;
+                let list = self.force(&value, scope)?;
+                list.collapse()?;
+                // Keep all evidence from the single accepted list snapshot.
+                let mut element = list.as_ref().clone();
+                let items = std::mem::replace(&mut element.data, J::Null);
+                for item in items.list()? {
+                    let (envs, lazy, captures) = (self.envs.len(), self.lazy.len(), self.captures);
+                    let child = self.child(scope, "for");
+                    element.data = item.clone();
+                    self.define(child, name, Binding::Data(Value::Ready(Rc::new(element.clone()))))?;
+                    if let Some(result) = self.block(body, child)? {
+                        return Ok(Some(result));
+                    }
+                    self.reclaim(envs, lazy, captures);
+                }
+            }
+            Action::Throw(id) => {
+                let value = self.eval(*id, scope)?;
+                let s = self.force(&value, scope)?;
+                s.collapse()?;
+                return Err(Fault::new("Exception", &s.data.display()));
+            }
+            Action::Try(body, name, handler) => {
+                let child = self.child(scope, "try");
+                let fault = match self.block(body, child) {
+                    Ok(flow) => return Ok(flow),
+                    Err(fault) => fault,
+                };
+                let record = object!(
+                    "kind" => J::Str(fault.kind),
+                    "message" => J::Str(fault.message),
+                    "line" => J::Int(fault.line.unwrap_or(stmt.line) as i64),
+                );
+                let catch = self.child(scope, "catch");
+                self.define(catch, name, Binding::Data(Value::plain(record)))?;
+                return self.block(handler, catch);
             }
             Action::Eval(id) => {
                 self.eval(*id, scope)?;
             }
             Action::Return(id) => return Ok(Some(self.eval(*id, scope)?)),
             Action::If(id, yes, no) => {
-                let value = self.eval(*id, scope)?;
-                let cond = self.force(&value, scope)?;
-                cond.collapse()?;
-                let branch = match cond.data {
-                    J::Bool(true) => yes,
-                    J::Bool(false) => no,
-                    _ => return Err(Fault::ty("expected Bool")),
-                };
+                let branch = if self.condition(*id, scope)? { yes } else { no };
                 let child = self.child(scope, "branch");
                 return self.block(branch, child);
             }
@@ -296,8 +459,8 @@ impl<'a> Runtime<'a> {
 
     fn eval(&mut self, id: Id, scope: Scope) -> Res<Value> {
         self.enter()?;
-        let expr = &self.exprs[id];
-        let result = self.expression(expr, scope);
+        let expr = self.exprs[id].clone();
+        let result = self.expression(&expr, scope);
         self.depth -= 1;
         result
     }
@@ -317,10 +480,17 @@ impl<'a> Runtime<'a> {
                 s.citations.push(J::Int(expr.line as i64));
                 Ok(Value::Ready(Rc::new(s)))
             }
-            Form::Name(name) => match self.lookup(scope, name)? {
-                Binding::Data(v) => Ok(v),
-                _ => Err(Fault::ty("functions must be called")),
-            },
+            Form::Name(name) => self.lookup(scope, name),
+            Form::Lambda(params, body) => {
+                Self::parameters(params)?;
+                let func = Action::Function(
+                    "lambda".to_string(),
+                    params.clone(),
+                    Type::default(),
+                    body.clone(),
+                );
+                Ok(Value::Callable(Rc::new(func), scope))
+            }
             Form::Collapse(id) => {
                 let v = self.eval(*id, scope)?;
                 let s = self.force(&v, scope)?;
@@ -329,13 +499,16 @@ impl<'a> Runtime<'a> {
             }
             Form::Attribute(id, name) => {
                 let v = self.eval(*id, scope)?;
+                if let Value::Instance(_, obj) = &v {
+                    return self.member(*obj, name);
+                }
                 match name.as_str() {
                     "owner" => Ok(Value::plain(match v {
-                        Value::Ready(_) => text("certain"),
-                        Value::Lazy(i) => match self.lazy[i].owner {
-                            Some(owner) => text(&self.envs[owner].label),
+                        Value::Lazy(i) => match &self.lazy[i].owner {
+                            Some(owner) => text(owner),
                             None => J::Null,
                         },
+                        _ => text("certain"),
                     })),
                     "confidence" | "because" | "decision" | "resolution" | "citations" => {
                         let s = self.force(&v, scope)?;
@@ -377,20 +550,32 @@ impl<'a> Runtime<'a> {
                 let values = self.values(ids, scope)?;
                 self.lift(Op::Call("listOf".to_string()), values)
             }
-            Form::Call(target, ids) => match &self.exprs[*target].form {
+            Form::Call(target, ids) => match &self.exprs[*target].clone().form {
                 Form::Attribute(receiver, name) => {
-                    let mut args = vec![self.eval(*receiver, scope)?];
-                    args.extend(self.values(ids, scope)?);
+                    let receiver = self.eval(*receiver, scope)?;
+                    let mut args = self.values(ids, scope)?;
+                    if let Value::Instance(_, obj) = &receiver {
+                        let method = self.member(*obj, name)?;
+                        return self.invoke(method, args);
+                    }
+                    args.insert(0, receiver);
                     self.lift(Op::Method(name.clone()), args)
                 }
                 Form::Name(name) => {
+                    if name == "async" {
+                        return self.spawn(ids, scope);
+                    }
                     if name == "sample" && ids.len() != 1 {
                         return Err(Fault::ty("sample expects exactly one argument"));
                     }
                     let args = self.values(ids, scope)?;
                     self.call(name, args, scope)
                 }
-                _ => Err(Fault::ty("only named functions or member methods can be called")),
+                _ => {
+                    let callee = self.eval(*target, scope)?;
+                    let args = self.values(ids, scope)?;
+                    self.invoke(callee, args)
+                }
             },
         }
     }
@@ -400,6 +585,10 @@ impl<'a> Runtime<'a> {
             "sample" => return Ok(Value::Ready(self.force(&args[0], scope)?)),
             "hi" if args.is_empty() => return Ok(Value::plain(text("hi! 🐈\u{200d}⬛"))),
             "hi" => return Err(Fault::ty("hi() takes no arguments")),
+            "await" => return Self::wait(&args),
+            "print" if self.worker => {
+                return Err(Fault::new("AsyncError", "print is unavailable inside async"));
+            }
             "print" => {
                 let mut parts = Vec::new();
                 for v in args {
@@ -416,24 +605,81 @@ impl<'a> Runtime<'a> {
             _ if stdlib::intrinsic(name) => return self.lift(Op::Call(name.to_string()), args),
             _ => (),
         }
-        match self.lookup(scope, name)? {
-            Binding::Function(Action::Function(_, params, result, body), closure) => {
-                if args.len() != params.len() {
-                    return Err(Fault::ty(&format!(
-                        "{name} expects {} arguments, got {}",
-                        params.len(),
-                        args.len()
-                    )));
+        let callee = self.lookup(scope, name)?;
+        self.invoke(callee, args)
+    }
+
+    fn member(&self, obj: Scope, name: &str) -> Res<Value> {
+        // Field and bound method lookup stops at the instance boundary.
+        for (k, binding) in &self.envs[obj].names {
+            if k == name && name != "this" {
+                if let Binding::Data(v) = binding {
+                    return v.available();
                 }
-                let child = self.child(closure, name);
-                for ((param, typ), value) in params.iter().zip(args) {
-                    let checked = self.typed(value, typ)?;
-                    self.define(child, param, Binding::Data(checked))?;
-                }
-                let v = self.block(body, child)?.unwrap_or_else(|| Value::plain(J::Null));
-                self.typed(v, result)
             }
-            _ => Err(Fault::ty(&format!("'{name}' is not callable"))),
+        }
+        Err(Fault::ty(&format!("no member '{name}'")))
+    }
+
+    fn invoke(&mut self, callee: Value, args: Vec<Value>) -> Res<Value> {
+        let (action, closure) = match callee {
+            Value::Callable(action, closure) => (action, closure),
+            _ => return Err(Fault::ty("value is not callable")),
+        };
+        let (name, params) = match action.as_ref() {
+            Action::Function(name, params, ..) | Action::Class(name, params, _) => (name, params),
+            _ => return Err(Fault::ty("value is not callable")),
+        };
+        if args.len() != params.len() {
+            return Err(Fault::ty(&format!(
+                "{name} expects {} arguments, got {}",
+                params.len(),
+                args.len()
+            )));
+        }
+        let child = self.child(closure, name);
+        for ((key, typ), v) in params.iter().zip(args) {
+            let checked = self.typed(closure, v, typ)?;
+            self.define(child, key, Binding::Data(checked))?;
+        }
+        match action.as_ref() {
+            Action::Function(_, _, result, body) => {
+                let v = self.block(body, child)?.unwrap_or_else(|| Value::plain(J::Null));
+                self.typed(closure, v, result)
+            }
+            Action::Class(_, _, methods) => {
+                let instance = Value::Instance(name.clone(), child);
+                self.define(child, "this", Binding::Data(instance.clone()))?;
+                self.block(methods, child)?;
+                Ok(instance)
+            }
+            _ => Err(Fault::ty("value is not callable")),
+        }
+    }
+}
+
+impl Runtime {
+    pub fn interactive(&mut self, body: &[Stmt]) -> Res<()> {
+        let Some((last, prefix)) = body.split_last() else {
+            return Ok(());
+        };
+        let Action::Eval(id) = last.action else {
+            return self.run(body);
+        };
+        self.run(prefix)?;
+        let value = self.eval(id, 0).map_err(|e| e.at(last.line))?;
+        let line = match &value {
+            Value::Ready(s) if s.data == J::Null => return Ok(()),
+            Value::Task(_) => "<task>".to_string(),
+            Value::Callable(..) => "<function>".to_string(),
+            Value::Instance(name, _) => format!("<{name}>"),
+            _ => self.force(&value, 0).map_err(|e| e.at(last.line))?.data.display(),
+        };
+        if self.host {
+            send(J::List(vec![text("out"), J::Str(line)]))
+        } else {
+            println!("{line}");
+            Ok(())
         }
     }
 }

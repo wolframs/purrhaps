@@ -1,0 +1,132 @@
+//! Only owned data and code cross the thread boundary. A closure refers to a
+//! scope index, so restoring the same indices preserves lexical lookup without
+//! sharing mutable bindings, pending tasks, oracle caches or the host stream.
+use super::*;
+use std::cell::RefCell;
+use std::thread;
+
+enum Capture {
+    Ready(Sample),
+    Function(Action, Scope),
+    Instance(String, Scope),
+    Blocked,
+}
+
+struct Frame {
+    parent: Option<Scope>,
+    label: String,
+    names: Vec<(String, Option<Type>, Capture)>,
+}
+
+impl Frame {
+    fn save(env: &Env) -> Self {
+        let mut names = Vec::new();
+        for (name, binding) in &env.names {
+            let (value, typ) = match binding {
+                Binding::Data(v) => (v, None),
+                Binding::Variable(v, t) => (v, Some(t.clone())),
+            };
+            let capture = match value {
+                Value::Ready(s) => Capture::Ready(s.as_ref().clone()),
+                Value::Callable(action, scope) => Capture::Function(action.as_ref().clone(), *scope),
+                Value::Instance(name, scope) => Capture::Instance(name.clone(), *scope),
+                _ => Capture::Blocked,
+            };
+            names.push((name.clone(), typ, capture));
+        }
+        Self {
+            parent: env.parent,
+            label: env.label.clone(),
+            names,
+        }
+    }
+
+    fn restore(self) -> Env {
+        let mut names = Vec::new();
+        for (name, typ, capture) in self.names {
+            let v = match capture {
+                Capture::Ready(sample) => Value::Ready(Rc::new(sample)),
+                Capture::Function(action, scope) => Value::Callable(Rc::new(action), scope),
+                Capture::Instance(name, scope) => Value::Instance(name, scope),
+                Capture::Blocked => Value::Blocked,
+            };
+            let binding = match typ {
+                None => Binding::Data(v),
+                Some(t) => Binding::Variable(v, t),
+            };
+            names.push((name, binding));
+        }
+        Env {
+            parent: self.parent,
+            label: self.label,
+            names,
+            cached: Vec::new(),
+            lazy_start: 0,
+        }
+    }
+}
+
+pub(super) enum Task {
+    Running(thread::JoinHandle<Res<Sample>>),
+    Ready(Res<Rc<Sample>>),
+}
+
+impl Value {
+    pub(super) fn available(&self) -> Res<Value> {
+        if matches!(self, Value::Blocked) {
+            return Err(Fault::new("AsyncError", "async requires deterministic inputs"));
+        }
+        Ok(self.clone())
+    }
+}
+
+impl Runtime {
+    pub(super) fn spawn(&self, ids: &[Id], scope: Scope) -> Res<Value> {
+        if ids.len() != 1 {
+            return Err(Fault::ty("async(expression) takes exactly one argument"));
+        }
+        if self.worker {
+            return Err(Fault::new("AsyncError", "nested async is unavailable"));
+        }
+        let id = ids[0];
+        let serial = self.serial;
+        let frames: Vec<Frame> = self.envs.iter().map(Frame::save).collect();
+        let exprs = self.exprs.iter().map(|e| e.as_ref().clone()).collect();
+        let worker = thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let config = object!("budget" => J::Int(0), "seed" => text("0"));
+                let mut rt = Runtime::new(exprs, config, false)?;
+                rt.envs = frames.into_iter().map(Frame::restore).collect();
+                rt.serial = serial;
+                rt.worker = true;
+                match rt.eval(id, scope)? {
+                    Value::Ready(s) => Ok(s.as_ref().clone()),
+                    _ => Err(Fault::new(
+                        "AsyncError",
+                        "async requires a deterministic data result",
+                    )),
+                }
+            })
+            .map_err(|_| Fault::new("AsyncError", "cannot start async worker"))?;
+        Ok(Value::Task(Rc::new(RefCell::new(Task::Running(worker)))))
+    }
+
+    pub(super) fn wait(args: &[Value]) -> Res<Value> {
+        let [Value::Task(task)] = args else {
+            return Err(Fault::ty("await requires one task"));
+        };
+        let mut state = task.borrow_mut();
+        if let Task::Ready(result) = &*state {
+            return result.clone().map(Value::Ready);
+        }
+        let failed = Fault::new("AsyncError", "async worker failed");
+        let Task::Running(worker) = std::mem::replace(&mut *state, Task::Ready(Err(failed.clone())))
+        else {
+            return Err(failed);
+        };
+        let result = worker.join().unwrap_or(Err(failed)).map(Rc::new);
+        *state = Task::Ready(result.clone());
+        result.map(Value::Ready)
+    }
+}

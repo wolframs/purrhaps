@@ -10,7 +10,7 @@ reads `.prr` directly. Its handwritten parser feeds both a tree-walking interpre
 and a native Rust emitter. The offline binary runs on its own. The `prr` launcher
 adds project manifests, external model adapters and Cargo project packaging with
 Python 3.11+ and its standard library. The original Python implementation remains
-available for comparison.
+available for comparison on the earlier language subset.
 
 ## First contact
 
@@ -24,6 +24,8 @@ first. Later builds reuse that toolchain.
 ```sh
 make rattle
 build/purrhaps examples/rattle_cats.prr --stats
+./prr examples/rattle/supper.prr
+./prr --repl
 ./prr --project examples/projects/escalation --stats
 make test-rattle
 ```
@@ -75,6 +77,52 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 .venv/bin/purrhaps examples/hello.prr
 ```
+
+## Two cats, one bowl short
+
+[Miso and Tofu](examples/rattle/supper.prr) place their dinner orders on
+separate threads. Tofu has a grievance.
+
+```text
+Miso accepts 6 treats
+Tofu demands a recount
+Tofu accepts 8 treats
+```
+
+Try a smaller order in `./prr --repl` from the repository root.
+
+```kotlin
+import "examples/rattle/cat.prr"
+val tofu = Cat("Tofu", 8)
+val count = { bowls: List<Int> -> bowls.sum() }
+val dinner = async(tofu.order(count([3, 4])))
+try {
+    print(await(dinner))
+} catch (e) {
+    print(e.message)
+}
+```
+
+The [class](examples/rattle/cat.prr) has immutable fields and a method that
+can `throw`. Lambdas capture their surroundings. Use `var` for a binding you
+want to reassign, `for` to visit a list, and `while` for the inevitable top-up.
+
+```kotlin
+var treats = 0
+for (n in [3, 4]) treats = treats + n
+while (treats < tofu.appetite) treats = treats + 1
+print(tofu.order(treats))
+```
+
+Each `async(expression)` runs on a worker with a private snapshot. Use
+`sample(x)` **before** launching if you need an oracle result. Workers can
+compute with that evidence, but cannot print, sample a recipe or start
+another worker. Repeated `await` calls share the result or error.
+
+The REPL remembers variables, closures, imports, cached samples and the call
+budget. A bare expression displays its value. Use `:cancel` to discard an
+unfinished block and `:quit` to leave. See the [language guide](dogs/language.md)
+for import paths, scopes and error handling.
 
 ## Enter Rust-land
 
@@ -212,7 +260,8 @@ already installed on that server:
   --timeout 150 --max-calls 30 --stats
 ```
 
-This sends program source and sampled inputs to that server. The adapter uses
+This sends program source and sampled inputs to that server. Source includes
+expanded imports and, in the REPL, the session's accepted input so far. The adapter uses
 Ollama's [chat API](https://docs.ollama.com/api/chat) and
 [structured output format](https://docs.ollama.com/capabilities/structured-outputs).
 It neither installs models nor reads credentials. Adapter transport is tested with
@@ -241,6 +290,7 @@ There are no automatic retries, so a failed call does not silently multiply cost
 
 ```sh
 ./prr examples/hello.prr --check   # syntax only, zero oracle calls
+./prr examples/rattle/supper.prr --types   # infer types without execution
 ./prr examples/hello.prr --seed 7  # reproducible demo PRNG sequence
 ./prr examples/uncertainty.prr    # deliberate collapse failure
 ```
@@ -249,15 +299,18 @@ There are no automatic retries, so a failed call does not silently multiply cost
 to 1,000; subprocess calls have a configurable timeout. Diagnostics include a
 source line and exit with status 1. `--check` only parses; it does not type-check.
 
-## Boundaries of this first litter
+The optional `--types` pass prints inferred top-level types and reports
+conflicts with source lines. For supper it infers `count: Function<List<Int>,Int>`
+and `first: Task<String>`. Unknown inputs can remain `Any`. Runtime annotations
+still check actual samples. Both `--types` and `--repl` work in `build/purrhaps`
+and `./prr`. Use the Rattle frontend for the new syntax and its Rust output.
 
-Supported: immutable declarations, optional runtime type annotations, arithmetic,
-comparisons, eager Boolean operators, functions, `return`, lexical scopes,
-`if`/`else`, temperature blocks, field/index access, collection literals, recursive
-runtime types, library methods, project manifests, scoped model routes, and provenance.
+## Where the cats draw the line
 
-Not implemented: loops, assignment, imports, classes, lambdas,
-exceptions in source code, static type inference, async execution, or a REPL.
+Imports share one namespace. Classes, functions and tasks are runtime objects
+and cannot be put into JSON lists or sent to an oracle. Loops can run forever
+even with a strict oracle budget.
+
 The self-introspection joke is represented by low-confidence demo answers, not
 an empirical 74% distribution. Ownership is observable last-reader metadata;
 there is no borrow enforcement or memory-safety claim.

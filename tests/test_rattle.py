@@ -47,7 +47,14 @@ class RattleTests(unittest.TestCase):
             with self.subTest(path=path):
                 check = invoke("./prr", str(path), "--check")
                 self.assertEqual(check.returncode, 0, check.stderr)
-                if path.name == "hello.prr":  # Backend-specific nonzero-temperature RNG.
+                if path.parent.name == "rattle":  # New syntax lives in the Rattle frontend.
+                    types = invoke("./prr", str(path), "--types")
+                    self.assertEqual(types.returncode, 0, types.stderr)
+                    solo = invoke(ENGINE, str(path), "--stats")
+                    rt = invoke("./prr", str(path), "--stats")
+                    self.assertEqual(solo.returncode, 0, solo.stderr)
+                    self.assertEqual(observed(solo), observed(rt), rt.stderr)
+                elif path.name == "hello.prr":  # Backend-specific nonzero-temperature RNG.
                     proc = invoke("./prr", str(path), "--stats")
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     self.assertIn("calls=11", proc.stderr)

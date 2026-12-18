@@ -1,9 +1,12 @@
 #![allow(dead_code)] // Each generated program uses a different runtime subset.
 use serde_json::{json, Value as J};
+#[path = "language.rs"]
+mod language;
 #[path = "project.rs"]
 mod project;
 #[path = "providers.rs"]
 mod providers;
+use language::Task;
 use project::Project;
 use std::{
     cell::RefCell,
@@ -78,6 +81,10 @@ impl Sample {
 pub enum V {
     Certain(Sample),
     Maybe(Rc<RefCell<Uncertain>>),
+    Callable(Function),
+    Instance(String, Scope),
+    Task(Rc<RefCell<Task>>),
+    Unavailable,
 }
 pub struct Uncertain {
     recipe: Recipe,
@@ -94,7 +101,9 @@ fn maybe(recipe: impl Fn(&mut Rt, Scope) -> Res<Sample> + 'static, cached: bool)
     })))
 }
 #[derive(Clone)]
-struct Function {
+pub struct Function {
+    name: String,
+    constructor: bool,
     params: Vec<(String, String)>,
     typ: String,
     body: Block,
@@ -103,15 +112,19 @@ struct Function {
 #[derive(Clone)]
 enum Binding {
     Value(V),
-    Function(Function),
+    Variable(String, V),
 }
 struct Env {
     label: String,
     parent: Option<Scope>,
     values: HashMap<String, Binding>,
+    cached: Vec<std::rc::Weak<RefCell<Uncertain>>>,
 }
 pub struct Rt {
     envs: Vec<Env>,
+    next_label: usize,
+    captures: usize,
+    worker: bool,
     source: String,
     pub calls: usize,
     temperature: f64,
@@ -426,7 +439,11 @@ impl Rt {
                 label: "module".into(),
                 parent: None,
                 values,
+                cached: vec![],
             }],
+            next_label: 1,
+            captures: 0,
+            worker: false,
             source: source.into(),
             calls: 0,
             temperature: 0.7,
@@ -466,10 +483,12 @@ impl Rt {
     pub fn child(&mut self, parent: Scope, label: &str) -> Scope {
         let n = self.envs.len();
         self.envs.push(Env {
-            label: format!("{label}#{n}"),
+            label: format!("{label}#{}", self.next_label),
+            cached: vec![],
             parent: Some(parent),
             values: HashMap::new(),
         });
+        self.next_label += 1;
         n
     }
     fn lookup(&self, mut scope: Scope, name: &str) -> Res<Binding> {
@@ -495,13 +514,17 @@ impl Rt {
     }
     pub fn name(&self, scope: Scope, name: &str) -> Res<V> {
         match self.lookup(scope, name)? {
-            Binding::Value(v) => Ok(v),
-            _ => fail("TypeError", "functions must be called"),
+            Binding::Value(v) | Binding::Variable(_, v) => v.available(),
         }
     }
     pub fn force(&mut self, v: &V, scope: Scope) -> Res<Sample> {
         match v {
             V::Certain(s) => Ok(s.clone()),
+            V::Task(_) => fail("TypeError", "use await(task) to read a task"),
+            V::Callable(_) => fail("TypeError", "functions must be called"),
+            V::Instance(name, _) => fail("TypeError", format!("{name} is not JSON data")),
+            V::Unavailable => fail("AsyncError", "async requires deterministic inputs"),
+            V::Maybe(_) if self.worker => fail("AsyncError", "async requires deterministic inputs"),
             V::Maybe(cell) => {
                 let (recipe, cached) = {
                     let mut m = cell.borrow_mut();
@@ -517,6 +540,7 @@ impl Rt {
                 let result = result?;
                 if cached {
                     cell.borrow_mut().cache.insert(scope, result.clone());
+                    self.envs[scope].cached.push(Rc::downgrade(cell));
                 }
                 Ok(result)
             }
@@ -540,13 +564,26 @@ impl Rt {
         }
         Ok(V::Certain(s))
     }
-    fn checked(&mut self, v: V, typ: &str) -> Res<V> {
+    fn checked(&mut self, scope: Scope, v: V, typ: &str) -> Res<V> {
+        if let Some(name) = typ.strip_suffix('?') {
+            if matches!(&v, V::Certain(s) if s.data.is_null())
+                && (matches!(name, "Task" | "Function")
+                    || matches!(self.name(scope, name), Ok(V::Callable(f)) if f.constructor && f.name == name))
+            {
+                return Ok(v);
+            }
+        }
         match v {
+            V::Instance(ref name, _) if typ.trim_end_matches('?') == name => Ok(v),
+            V::Task(_) if matches!(typ, "Task" | "Task?") => Ok(v),
+            V::Callable(_) if matches!(typ, "Function" | "Function?") => Ok(v),
             V::Certain(s) => Ok(V::Certain(typed(s, typ)?)),
-            _ => {
+            V::Maybe(_) => {
                 let t = typ.to_owned();
                 Ok(maybe(move |rt, s| typed(rt.force(&v, s)?, &t), false))
             }
+            _ if matches!(typ, "" | "Any" | "Any?") => Ok(v),
+            _ => fail("TypeError", format!("expected {typ}")),
         }
     }
     pub fn declare(
@@ -558,9 +595,9 @@ impl Rt {
         expr: Expr,
         line: usize,
     ) -> Res<()> {
-        let v = if mode == "val" {
+        let v = if mode == "val" || mode == "var" {
             let v = self.eval(expr, scope)?;
-            self.checked(v, typ)?
+            self.checked(scope, v, typ)?
         } else {
             let t = typ.to_owned();
             let decision_mode = mode == "definitely";
@@ -609,7 +646,12 @@ impl Rt {
                 mode == "perhaps",
             )
         };
-        self.define(scope, name, Binding::Value(v))
+        let binding = if mode == "var" {
+            Binding::Variable(typ.into(), v)
+        } else {
+            Binding::Value(v)
+        };
+        self.define(scope, name, binding)
     }
     pub fn escalate(
         &mut self,
@@ -750,25 +792,8 @@ impl Rt {
         typ: &str,
         body: Block,
     ) -> Res<()> {
-        let mut seen = std::collections::HashSet::new();
-        for (p, _) in &params {
-            if !seen.insert(*p) {
-                return fail("NameError", "duplicate function parameter");
-            }
-        }
-        self.define(
-            scope,
-            name,
-            Binding::Function(Function {
-                params: params
-                    .into_iter()
-                    .map(|(n, t)| (n.into(), t.into()))
-                    .collect(),
-                typ: typ.into(),
-                body,
-                closure: scope,
-            }),
-        )
+        let f = Function::new(name, params, typ, body, scope, false)?;
+        self.define(scope, name, Binding::Value(V::Callable(f)))
     }
     pub fn branch(&mut self, scope: Scope, v: V, yes: Block, no: Block) -> Res<Option<V>> {
         let v = self.collapse(&v, scope)?;
@@ -946,10 +971,13 @@ impl Rt {
         }
     }
     pub fn attribute(&mut self, scope: Scope, v: V, name: &str) -> Res<V> {
+        if let V::Instance(_, object) = v {
+            return self.member(object, name);
+        }
         if name == "owner" {
             return Ok(definite(match &v {
-                V::Certain(_) => json!("certain"),
                 V::Maybe(m) => json!(m.borrow().owner),
+                _ => json!("certain"),
             }));
         }
         if [
@@ -1129,7 +1157,11 @@ impl Rt {
                     "The standard library's sole certainty.",
                 )));
             }
+            "await" => return self.wait(values),
             "print" => {
+                if self.worker {
+                    return fail("AsyncError", "print is unavailable inside async");
+                }
                 let mut parts = vec![];
                 for v in values {
                     parts.push(display(&self.force(&v, scope)?.data))
@@ -1152,27 +1184,8 @@ impl Rt {
             let n = name.to_owned();
             return self.lift(values, move |data| intrinsic(&n, data));
         }
-        let f = match self.lookup(scope, name)? {
-            Binding::Function(f) => f,
-            _ => return fail("TypeError", format!("'{name}' is not callable")),
-        };
-        if values.len() != f.params.len() {
-            return fail(
-                "TypeError",
-                format!(
-                    "{name} expects {} arguments, got {}",
-                    f.params.len(),
-                    values.len()
-                ),
-            );
-        }
-        let child = self.child(f.closure, name);
-        for ((name, typ), v) in f.params.iter().zip(values) {
-            let v = self.checked(v, typ)?;
-            self.define(child, name, Binding::Value(v))?;
-        }
-        let result = (f.body)(self, child)?.unwrap_or_else(|| definite(J::Null));
-        self.checked(result, &f.typ)
+        let target = self.name(scope, name)?;
+        self.invoke(target, values)
     }
     fn ask(&mut self, kind: &str, input: J, typ: &str, line: usize) -> Res<Sample> {
         if self.calls >= self.max_calls {
@@ -1252,6 +1265,9 @@ impl Rt {
         })
     }
     pub fn method(&mut self, receiver: V, name: &str, mut values: Vec<V>) -> Res<V> {
+        if let V::Instance(_, object) = receiver {
+            return self.invoke(self.member(object, name)?, values);
+        }
         let n = name.to_owned();
         values.insert(0, receiver);
         self.lift(values, move |data| method(&n, &data[0], &data[1..]))

@@ -1,6 +1,6 @@
 //! Lower the parsed program to the existing native runtime's function ABI.
 //! User-controlled strings occur only as escaped Rust literals.
-use crate::syntax::{Action, Body, Expr, Form, Id, Program, Stmt};
+use crate::syntax::{Action, Body, Expr, Form, Id, Program, Stmt, Type};
 use crate::{Fault, Res};
 
 pub fn rust(program: &Program, source: &str) -> Res<String> {
@@ -30,6 +30,14 @@ fn quoted(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn parameters(params: &[(String, Type)]) -> String {
+    let mut args = Vec::new();
+    for (key, typ) in params {
+        args.push(format!("({}, {})", quoted(key), quoted(&typ.canonical())));
+    }
+    format!("vec![{}]", args.join(", "))
 }
 
 struct Emitter<'a> {
@@ -99,7 +107,18 @@ impl<'a> Emitter<'a> {
                 self.operands(&[*x, *y], &mut body, depth)?;
                 "rt.index(arg0, arg1)".to_string()
             }
+            Form::Lambda(params, block) => {
+                let nested = self.block(block)?;
+                format!("rt.lambda(scope, {}, {nested})", parameters(params))
+            }
             Form::Call(target, items) => match &self.exprs[*target].form {
+                Form::Name(name) if name == "async" => {
+                    let mut args = Vec::new();
+                    for item in items {
+                        args.push(self.expr(*item, depth + 1)?);
+                    }
+                    format!("rt.spawn(scope, &[{}])", args.join(", "))
+                }
                 Form::Name(name) => {
                     let args = if name == "sample" && items.len() != 1 {
                         "vec![]".to_string()
@@ -115,9 +134,10 @@ impl<'a> Emitter<'a> {
                     format!("rt.method(receiver, {}, {args})", quoted(k))
                 }
                 _ => {
-                    return Err(
-                        Fault::ty("only named functions or member methods can be called").at(line)
-                    );
+                    let target = self.expr(*target, depth + 1)?;
+                    body.push_str(&format!("    let callee = rt.eval({target}, scope)?;\n"));
+                    let args = self.operands(items, &mut body, depth)?;
+                    format!("rt.invoke(callee, {args})")
                 }
             },
         };
@@ -142,16 +162,46 @@ impl<'a> Emitter<'a> {
                     )
                 }
             }
-            Action::Function(name, params, t, block) => {
-                let mut args = Vec::new();
-                for (key, typ) in params {
-                    args.push(format!("({}, {})", quoted(key), quoted(&typ.canonical())));
-                }
+            Action::Assign(name, x) => {
+                let value = self.expr(*x, 0)?;
+                format!("rt.assign(scope, {}, {value})?; Ok(None)", quoted(name))
+            }
+            Action::While(x, block) => {
+                let condition = self.expr(*x, 0)?;
+                let nested = self.block(block)?;
+                format!("rt.while_loop(scope, {condition}, {nested})")
+            }
+            Action::For(name, x, block) => {
+                let list = self.expr(*x, 0)?;
                 let nested = self.block(block)?;
                 format!(
-                    "rt.function(scope, {}, vec![{}], {}, {nested})?; Ok(None)",
+                    "let v = rt.eval({list}, scope)?; rt.for_loop(scope, {}, v, {nested})",
+                    quoted(name)
+                )
+            }
+            Action::Throw(x) => {
+                let value = self.expr(*x, 0)?;
+                format!("let v = rt.eval({value}, scope)?; rt.raise(scope, v)")
+            }
+            Action::Try(block, name, handler) => {
+                let nested = self.block(block)?;
+                let catch = self.block(handler)?;
+                format!("rt.attempt(scope, {nested}, {}, {catch})", quoted(name))
+            }
+            Action::Class(name, params, block) => {
+                let nested = self.block(block)?;
+                format!(
+                    "rt.class(scope, {}, {}, {nested})?; Ok(None)",
                     quoted(name),
-                    args.join(", "),
+                    parameters(params)
+                )
+            }
+            Action::Function(name, params, t, block) => {
+                let nested = self.block(block)?;
+                format!(
+                    "rt.function(scope, {}, {}, {}, {nested})?; Ok(None)",
+                    quoted(name),
+                    parameters(params),
                     quoted(&t.canonical())
                 )
             }

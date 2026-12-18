@@ -1,0 +1,208 @@
+//! Static counterparts of the deterministic operations in stdlib.
+use super::*;
+
+pub(super) fn numeric(t: &Type) -> Res<()> {
+    if dynamic(t) || !t.nullable && matches!(t.name.as_str(), "Int" | "Float") {
+        return Ok(());
+    }
+    Err(Fault::ty(&format!("expected a number, got {}", t.canonical())))
+}
+
+pub(super) fn binary(op: &str, a: Type, b: Type) -> Res<Type> {
+    match op {
+        "to" => return Ok(generic("Pair", vec![a, b])),
+        "==" | "!=" | "~=" | "?!=" => return Ok(ty("Bool")),
+        "&&" | "||" => {
+            require(&ty("Bool"), &a)?;
+            require(&ty("Bool"), &b)?;
+            return Ok(ty("Bool"));
+        }
+        "+" | "<" | ">" | "<=" | ">=" if a.name == "String" || b.name == "String" => {
+            require(&ty("String"), &a)?;
+            require(&ty("String"), &b)?;
+            return Ok(ty(if op == "+" { "String" } else { "Bool" }));
+        }
+        _ => (),
+    }
+    numeric(&a)?;
+    numeric(&b)?;
+    if matches!(op, "<" | ">" | "<=" | ">=") {
+        return Ok(ty("Bool"));
+    }
+    if op == "/" || a.name == "Float" || b.name == "Float" {
+        return Ok(ty("Float"));
+    }
+    Ok(ty(if dynamic(&a) || dynamic(&b) { "Any" } else { "Int" }))
+}
+
+pub(super) fn index(t: &Type, key: &Type) -> Res<Type> {
+    if dynamic(t) {
+        return Ok(ty("Any"));
+    }
+    if t.name == "Map" {
+        require(&ty("String"), key)?;
+        return Ok(nullable(arg(t, 1)));
+    }
+    require(&ty("Int"), key)?;
+    match t.name.as_str() {
+        "String" => Ok(ty("String")),
+        "List" => Ok(arg(t, 0)),
+        _ => Err(Fault::ty("indexing requires a List, String or Map")),
+    }
+}
+
+fn list(item: Type) -> Type {
+    generic("List", vec![item])
+}
+
+fn record_fields(name: &str) -> Vec<(&'static str, Type)> {
+    types::fields(name)
+        .into_iter()
+        .map(|(key, kind)| {
+            (
+                key,
+                if name == "Prompt" {
+                    list(ty("Message"))
+                } else {
+                    ty(kind)
+                },
+            )
+        })
+        .collect()
+}
+
+pub(super) fn field(t: &Type, key: &str) -> Res<Type> {
+    Ok(match (t.name.as_str(), key) {
+        ("Exception", "kind" | "message") => ty("String"),
+        ("Exception", "line") | ("String", "length") | ("Map" | "List", "size") => ty("Int"),
+        ("Map", "keys") => list(ty("String")),
+        ("Map", "values") => list(arg(t, 1)),
+        ("Pair", "first") => arg(t, 0),
+        ("Pair", "second") => arg(t, 1),
+        (_, "confidence") => ty("Float"),
+        (_, "owner") => nullable(ty("String")),
+        (_, "because") => ty("String"),
+        (_, "citations") => list(ty("Int")),
+        (_, "decision" | "resolution") => ty("Json"),
+        ("Map", _) => arg(t, 1),
+        _ if dynamic(t) => ty("Any"),
+        _ => {
+            for (name, value) in record_fields(&t.name) {
+                if key == name {
+                    return Ok(value);
+                }
+            }
+            return Err(Fault::ty(&format!("{} has no field '{key}'", t.name)));
+        }
+    })
+}
+
+pub(super) fn known(name: &str) -> bool {
+    crate::stdlib::intrinsic(name) || matches!(name, "hi" | "print" | "async" | "await" | "sample")
+}
+
+pub(super) fn call(name: &str, args: &[Type]) -> Res<Type> {
+    Ok(match (name, args.len()) {
+        ("print", _) => ty("Unit"),
+        ("hi", 0) => ty("String"),
+        ("sample", 1) => args[0].clone(),
+        ("async", 1) => generic("Task", args.to_vec()),
+        ("await", 1) => {
+            require(&ty("Task"), &args[0])?;
+            arg(&args[0], 0)
+        }
+        ("listOf", _) | ("emptyList", 0) => list(common(args)),
+        ("mapOf", _) | ("emptyMap", 0) => {
+            let mut values = Vec::new();
+            for pair in args {
+                require(&ty("Pair"), pair)?;
+                require(&ty("String"), &arg(pair, 0))?;
+                values.push(arg(pair, 1));
+            }
+            generic("Map", vec![ty("String"), common(&values)])
+        }
+        ("abs", 1) | ("minOf" | "maxOf", 2..) => {
+            for t in args {
+                numeric(t)?;
+            }
+            common(args)
+        }
+        ("Pair", 2) => generic("Pair", args.to_vec()),
+        _ if types::record(name) => {
+            let params: Vec<(String, Type)> = record_fields(name)
+                .into_iter()
+                .map(|(key, t)| (key.to_string(), t))
+                .collect();
+            invoke(&signature(&params, ty(name)), args)?
+        }
+        _ => return Err(Fault::ty(&format!("wrong argument count for {name}"))),
+    })
+}
+
+pub(super) fn method(t: &Type, name: &str, args: &[Type]) -> Res<Type> {
+    if dynamic(t) {
+        return Ok(ty("Any"));
+    }
+    let kind = t.name.as_str();
+    let string = ty("String");
+    let int = ty("Int");
+    Ok(match (kind, name, args.len()) {
+        (_, "toString", 0) => string,
+        ("String" | "List" | "Map", "isEmpty" | "isNotEmpty", 0) => ty("Bool"),
+        ("String" | "Map", "contains", 1) | ("String", "startsWith" | "endsWith", 1) => {
+            require(&string, &args[0])?;
+            ty("Bool")
+        }
+        ("List", "contains", 1) => ty("Bool"),
+        ("String" | "List", "first" | "last", 0) => index(t, &int)?,
+        ("String" | "List", "get" | "getOrNull", 1) => {
+            let value = index(t, &args[0])?;
+            if name == "getOrNull" {
+                nullable(value)
+            } else {
+                value
+            }
+        }
+        ("List", "sum", 0) => {
+            let item = arg(t, 0);
+            numeric(&item)?;
+            item
+        }
+        ("List", "sorted" | "reversed" | "distinct", 0) => t.clone(),
+        ("List", "take" | "drop", 1) => {
+            require(&int, &args[0])?;
+            t.clone()
+        }
+        ("List", "joinToString", 0 | 1) | ("String", "replace", 2) => {
+            for a in args {
+                require(&string, a)?;
+            }
+            string
+        }
+        ("String", "split", 1) => {
+            require(&string, &args[0])?;
+            list(string)
+        }
+        ("String", "trim" | "lowercase" | "uppercase", 0) => string,
+        ("String", "substring", 1 | 2) => {
+            for a in args {
+                require(&int, a)?;
+            }
+            string
+        }
+        ("String", "toIntOrNull", 0) => nullable(int),
+        ("String", "toDoubleOrNull", 0) => nullable(ty("Float")),
+        (_, "abs", 0) => {
+            numeric(t)?;
+            t.clone()
+        }
+        (_, "coerceIn", 2) => {
+            numeric(t)?;
+            for a in args {
+                numeric(a)?;
+            }
+            common(&[t.clone(), args[0].clone(), args[1].clone()])
+        }
+        _ => return Err(Fault::ty(&format!("no matching {} method '{name}'", t.name))),
+    })
+}

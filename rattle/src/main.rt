@@ -3,8 +3,10 @@
 #[macro_use]
 mod data;
 mod emit;
+mod infer;
 mod oracle;
 mod policy;
+mod repl;
 mod runtime;
 mod sample;
 mod stdlib;
@@ -16,6 +18,7 @@ use std::io::{self, Read, Write};
 
 type Res<T> = Result<T, Fault>;
 
+#[derive(Clone)]
 struct Fault {
     kind: String,
     message: String,
@@ -65,12 +68,16 @@ fn send(value: J) -> Res<()> {
 
 fn run() -> Res<()> {
     let mut file = String::new();
+    let mut filename = None;
     let mut config = object!("budget" => J::Int(1000), "seed" => text("0"));
     let mut check = false;
+    let mut types = false;
+    let mut interactive = false;
     let mut rust_source = false;
     let mut stats = false;
     let mut host = false;
-    let usage = "purrhaps [FILE|-] [--check|--rust-source] [--stats] [--seed N] [--max-calls N]";
+    let usage =
+        "purrhaps [FILE|-] [--check|--types|--rust-source|--repl] [--stats] [--seed N] [--max-calls N]";
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -79,6 +86,9 @@ fn run() -> Res<()> {
                 return Ok(());
             }
             "--check" => check = true,
+            "--types" => types = true,
+            "--repl" => interactive = true,
+            "--source-name" => filename = Some(args.next().ok_or_else(|| Fault::new("Usage", usage))?),
             "--rust-source" => rust_source = true,
             "--stats" => stats = true,
             "--host" => host = true,
@@ -101,11 +111,22 @@ fn run() -> Res<()> {
             _ => return Err(Fault::new("Usage", usage)),
         }
     }
-    if (check && rust_source) || (host && (check || rust_source || !file.is_empty())) {
+    if check as usize + types as usize + interactive as usize + rust_source as usize > 1
+        || host && (check || types || rust_source || !file.is_empty())
+        || interactive && !file.is_empty()
+    {
         return Err(Fault::new("Usage", usage));
     }
-    let source = if host {
+    if host {
         config = receive()?;
+        if let J::Str(name) = config.field("filename") {
+            filename = Some(name);
+        }
+    }
+    if interactive {
+        return repl::run(config, host, stats);
+    }
+    let raw = if host {
         config.field("source").string()?.to_string()
     } else if file.is_empty() || file == "-" {
         file = "-".to_string();
@@ -117,7 +138,11 @@ fn run() -> Res<()> {
     } else {
         std::fs::read_to_string(&file).map_err(|_| Fault::new("IOError", "cannot read source file"))?
     };
+    let source = syntax::input::Imports::default().expand(&raw, &filename.unwrap_or(file.clone()))?;
     let program = syntax::parse(&source)?;
+    if types {
+        return infer::report(&program);
+    }
     if rust_source {
         print!("{}", emit::rust(&program, &source)?);
         return Ok(());
@@ -126,17 +151,24 @@ fn run() -> Res<()> {
         println!("{file}: syntax is purrfect");
         return Ok(());
     }
-    let mut rt = runtime::Runtime::new(&program, config, host)?;
+    if host && source != raw {
+        send(J::List(vec![text("source"), J::Str(source)]))?;
+    }
+    let mut rt = runtime::Runtime::new(program.exprs, config, host)?;
     let result = rt.run(&program.body);
     if stats {
-        eprintln!(
-            "engine=rattle oracle={} decision_oracle={} calls={}",
-            rt.oracles.backend(false),
-            rt.oracles.backend(true),
-            rt.oracles.calls
-        );
+        report_stats(&rt);
     }
     result
+}
+
+fn report_stats(rt: &runtime::Runtime) {
+    eprintln!(
+        "engine=rattle oracle={} decision_oracle={} calls={}",
+        rt.oracles.backend(false),
+        rt.oracles.backend(true),
+        rt.oracles.calls
+    );
 }
 
 fn main() {

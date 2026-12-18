@@ -31,7 +31,7 @@ def _encode(data):
 
 
 def _configuration(source, project, options):
-    config = dict(source=source, seed=str(options.seed % (1 << 64)),
+    config = dict(source=source, filename=str(options.file or "-"), seed=str(options.seed % (1 << 64)),
                   budget=options.max_calls or 1000,
                   external_generative=options.oracle_command is not None,
                   external_decision=options.decision_oracle_command is not None)
@@ -73,18 +73,23 @@ def _answer(route, request, source, adapters, project, options):
 
 def run(source, project, options):
     engine = binary()
-    if options.check or options.emit_rust:
-        mode = "--check" if options.check else "--rust-source"
-        result = subprocess.run([engine, mode, "-"], input=source, encoding="utf-8", stdout=subprocess.PIPE)
+    if options.check or options.types or options.emit_rust:
+        mode = "--check" if options.check else "--types" if options.types else "--rust-source"
+        result = subprocess.run([engine, mode, "--source-name", str(options.file), "-"],
+                                input=source, encoding="utf-8", stdout=subprocess.PIPE)
         if result.returncode:
             return result.returncode
         if options.check:
             print(f"{options.file}: syntax is purrfect")
+        elif options.types:
+            print(result.stdout, end="")
         else:
             destination = write_project(result.stdout, options.emit_rust, project)
             print(f"Rust project written to {destination}")
         return 0
     args = [engine, "--host"]
+    if options.repl:
+        args.append("--repl")
     adapters = {}
     if options.stats:
         args.append("--stats")
@@ -101,6 +106,15 @@ def run(source, project, options):
                 event = json.loads(line)
                 if event[0] == "out":
                     print(event[1], flush=True)
+                elif event[0] == "source":
+                    source = event[1]
+                elif event[0] == "append":
+                    source += event[1]
+                elif event[0] == "prompt" and options.repl:
+                    if sys.stdin.isatty():
+                        print("...  " if event[1] else "prr> ", end="", flush=True)
+                    child.stdin.write(_encode(dict(line=sys.stdin.readline() or None)))
+                    child.stdin.flush()
                 elif event[0] == "ask":
                     child.stdin.write(_answer(event[1], event[2], source, adapters, project, options))
                     child.stdin.flush()

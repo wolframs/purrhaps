@@ -1,0 +1,6 @@
+class Cat(val name: String, val appetite: Int) {
+    fun order(portions: Int) {
+        if (portions < appetite) throw name + " demands a recount"
+        return name + " accepts " + portions.toString() + " treats"
+    }
+}

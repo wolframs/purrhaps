@@ -1,7 +1,8 @@
 # Native Rust backend
 
-Purrhaps can lower a `.prr` program into a Cargo project. Python is needed to
-transpile; the resulting executable contains its own Rust runtime and does not
+Purrhaps can lower a `.prr` program into a Cargo project. Use `./prr` for the
+Rattle frontend and its [language extensions](language.md#rattle-language-extensions).
+Python packages the project. The resulting executable contains its own Rust runtime and does not
 invoke Python or reparse Purrhaps source. Generated functions directly call native
 runtime operations. The full source remains embedded for oracle requests and
 source-line diagnostics.
@@ -9,7 +10,7 @@ source-line diagnostics.
 ## Build and run
 
 ```sh
-python3 -m purrhaps examples/hello.prr --emit-rust build/rust-hello
+./prr examples/hello.prr --emit-rust build/rust-hello
 cargo build --manifest-path build/rust-hello/Cargo.toml --release
 ./build/rust-hello/target/release/purrhaps-program --stats
 ```
@@ -29,6 +30,7 @@ The generated layout is:
 Cargo.toml
 src/main.rs       # Generated expression, statement, and block functions
 src/runtime.rs    # Native values, recipes, environments
+src/language.rs   # Loops, closures, classes, exceptions and workers
 src/project.rs    # TOML configuration and route validation
 src/providers.rs  # Configured provider transports
 .gitignore
@@ -105,7 +107,8 @@ The [standard library and model records](standard-library.md) run natively too.
 
 ## Semantics and deliberate differences
 
-Both runtimes support all currently parsed language constructs. Recipes preserve
+The native runtime supports the syntax of either frontend. Imports expand
+at generation time. The REPL and `--types` run in the Rattle frontend. Recipes preserve
 uncertainty through arithmetic, fields, arguments, and return values. Each reading
 scope has its own `perhaps` cache. `!!` and branches require confidence at least
 0.8. Native results validate oracle confidence and typed values before use; generative

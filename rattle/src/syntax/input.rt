@@ -1,0 +1,155 @@
+//! Source files share a module and one line-number space. Expand before
+//! parsing so both backends and every oracle see the very same program.
+use super::{Kind, Parser, Program, lex};
+use crate::{Fault, Res};
+use std::path::PathBuf;
+
+pub fn chunk(source: &str, first_line: usize, base: usize) -> Res<Program> {
+    let mut tokens = lex(source)?;
+    for token in &mut tokens {
+        token.line += first_line - 1;
+    }
+    let mut p = Parser {
+        tokens,
+        i: 0,
+        exprs: Vec::new(),
+        depth: 0,
+        base,
+    };
+    let body = p.program("<eof>")?;
+    Ok(Program { exprs: p.exprs, body })
+}
+
+pub fn incomplete(source: &str) -> bool {
+    let Ok(tokens) = lex(source) else { return false };
+    let mut stack = Vec::new();
+    let mut handlers = 0;
+    for token in tokens {
+        if token.kind == Kind::Id {
+            if token.word == "try" {
+                handlers += 1;
+            }
+            if token.word == "catch" && handlers > 0 {
+                handlers -= 1;
+            }
+        }
+        if token.kind != Kind::Symbol {
+            continue;
+        }
+        match token.word.as_str() {
+            "{" => stack.push("}"),
+            "(" => stack.push(")"),
+            "[" => stack.push("]"),
+            ")" | "}" | "]" if stack.pop() != Some(token.word.as_str()) => return false,
+            _ => (),
+        }
+    }
+    !stack.is_empty() || handlers > 0
+}
+
+#[derive(Default, Clone)]
+pub struct Imports {
+    seen: Vec<PathBuf>,
+    stack: Vec<PathBuf>,
+}
+
+impl Imports {
+    pub fn expand(&mut self, source: &str, filename: &str) -> Res<String> {
+        if !source.contains("import") {
+            return Ok(source.to_string());
+        }
+        let file = PathBuf::from(filename);
+        if filename != "-" {
+            if let Ok(path) = file.canonicalize() {
+                self.stack.push(path);
+            }
+        }
+        let result = self.expand_file(source, &file);
+        self.stack.clear();
+        result
+    }
+
+    fn expand_file(&mut self, source: &str, file: &PathBuf) -> Res<String> {
+        let tokens = lex(source)?;
+        let mut depth = 0usize;
+        let mut i = 0;
+        let mut out = String::new();
+        for (index, line) in source.split_inclusive('\n').enumerate() {
+            let start = i;
+            while tokens[i].kind != Kind::End && tokens[i].line == index + 1 {
+                i += 1;
+            }
+            let mut row = &tokens[start..i];
+            if row
+                .last()
+                .is_some_and(|t| t.kind == Kind::Symbol && t.word == "\n")
+            {
+                row = &row[..row.len() - 1];
+            }
+            if row
+                .first()
+                .is_some_and(|t| t.kind == Kind::Id && t.word == "import")
+            {
+                if depth != 0
+                    || row.len() < 2
+                    || row[1].kind != Kind::Quoted
+                    || !(row.len() == 2
+                        || row.len() == 3 && row[2].kind == Kind::Symbol && row[2].word == ";")
+                {
+                    return Err(Fault::new(
+                        "SyntaxError",
+                        "expected a top-level import \"file.prr\" on its own line",
+                    )
+                    .at(index + 1));
+                }
+                let loaded = self.load(file, &row[1].word).map_err(|e| e.at(index + 1))?;
+                out.push_str(&loaded);
+                if !loaded.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else {
+                for token in row {
+                    if token.kind == Kind::Symbol {
+                        match token.word.as_str() {
+                            "{" | "[" | "(" => depth += 1,
+                            "}" | "]" | ")" => depth = depth.saturating_sub(1),
+                            _ => (),
+                        }
+                    }
+                }
+                out.push_str(line);
+            }
+        }
+        Ok(out)
+    }
+
+    fn load(&mut self, file: &PathBuf, name: &str) -> Res<String> {
+        if name.starts_with('/') || !name.ends_with(".prr") {
+            return Err(Fault::new("ImportError", "imports require a relative .prr path"));
+        }
+        let parent = file
+            .parent()
+            .ok_or_else(|| Fault::new("ImportError", "missing parent directory"))?;
+        let path = parent.join(name);
+        let missing = || Fault::new("ImportError", &format!("cannot read {}", path.display()));
+        let resolved = path.canonicalize().map_err(|_| missing())?;
+        if self.stack.contains(&resolved) {
+            return Err(Fault::new("ImportError", &format!("circular import of {name}")));
+        }
+        if self.seen.contains(&resolved) {
+            return Ok(String::new());
+        }
+        if self.stack.len() >= 48 {
+            return Err(Fault::new("ImportError", "import depth exceeded"));
+        }
+        if !resolved.is_file() {
+            return Err(missing());
+        }
+        let source = std::fs::read_to_string(&resolved).map_err(|_| missing())?;
+        self.stack.push(resolved.clone());
+        let expanded = self.expand_file(&source, &resolved)?;
+        self.stack.pop();
+        self.seen.push(resolved);
+        Ok(expanded)
+    }
+}

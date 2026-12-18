@@ -1,0 +1,415 @@
+//! Optional, non-executing inference for the Rattle frontend. Types describe
+//! the eventual value, independently of confidence and sampling policy.
+use crate::syntax::{Action, Body, Expr, Form, Id, Program, Stmt, Type};
+use crate::{Fault, Res, types};
+
+mod builtins;
+
+fn ty(name: &str) -> Type {
+    Type::named(if name.is_empty() { "Any" } else { name })
+}
+fn param(t: &Type) -> Type {
+    if t.name.is_empty() { ty("Any") } else { t.clone() }
+}
+fn generic(name: &str, args: Vec<Type>) -> Type {
+    Type {
+        name: name.to_string(),
+        args,
+        nullable: false,
+    }
+}
+fn nullable(mut t: Type) -> Type {
+    t.nullable = true;
+    t
+}
+fn dynamic(t: &Type) -> bool {
+    matches!(t.name.as_str(), "" | "Any" | "Json")
+}
+fn arg(t: &Type, i: usize) -> Type {
+    t.args.get(i).cloned().unwrap_or_else(|| ty("Any"))
+}
+
+// Repeatedly pairing a value with itself can double the inferred type at
+// each declaration, even when the program is only a few lines long.
+fn bounded(t: &Type, depth: usize, remaining: &mut usize) -> Res<()> {
+    if depth > 128 || *remaining == 0 {
+        return Err(Fault::ty("inferred type is too complex"));
+    }
+    *remaining -= 1;
+    for arg in &t.args {
+        bounded(arg, depth + 1, remaining)?;
+    }
+    Ok(())
+}
+
+fn falls_through(body: &Body) -> bool {
+    body.iter().all(|stmt| match &stmt.action {
+        Action::Return(_) | Action::Throw(_) => false,
+        Action::With(_, _, nested) => falls_through(nested),
+        Action::If(_, a, b) | Action::Try(a, _, b) => falls_through(a) || falls_through(b),
+        _ => true,
+    })
+}
+
+fn common(items: &[Type]) -> Type {
+    let Some((first, rest)) = items.split_first() else {
+        return ty("Any");
+    };
+    let mut t = first.clone();
+    for other in rest {
+        if other.name == "Unit" {
+            t.nullable = t.name != "Unit";
+        } else if t.name == "Unit" {
+            t = nullable(other.clone());
+        } else if t.name == other.name && t.args == other.args {
+            t.nullable |= other.nullable;
+        } else {
+            return ty("Any");
+        }
+    }
+    t
+}
+
+fn compatible(expected: &Type, actual: &Type) -> bool {
+    if dynamic(expected) || dynamic(actual) || (expected.nullable && actual.name == "Unit") {
+        return true;
+    }
+    expected.name == actual.name
+        && (!actual.nullable || expected.nullable)
+        && (expected.args.is_empty()
+            || actual.args.is_empty()
+            || expected.args.len() == actual.args.len()
+                && expected
+                    .args
+                    .iter()
+                    .zip(&actual.args)
+                    .all(|(a, b)| compatible(a, b)))
+}
+
+fn require(expected: &Type, actual: &Type) -> Res<()> {
+    if compatible(expected, actual) {
+        return Ok(());
+    }
+    Err(Fault::ty(&format!(
+        "expected {}, got {}",
+        expected.canonical(),
+        actual.canonical()
+    )))
+}
+
+fn signature(params: &[(String, Type)], result: Type) -> Type {
+    let mut args: Vec<Type> = params.iter().map(|(_, t)| param(t)).collect();
+    args.push(result);
+    generic("Function", args)
+}
+
+fn invoke(f: &Type, args: &[Type]) -> Res<Type> {
+    if dynamic(f) {
+        return Ok(ty("Any"));
+    }
+    if f.name != "Function" {
+        return Err(Fault::ty(&format!("{} is not callable", f.canonical())));
+    }
+    let Some((result, params)) = f.args.split_last() else {
+        return Ok(ty("Any"));
+    };
+    if params.len() != args.len() {
+        return Err(Fault::ty(&format!(
+            "expected {} arguments, got {}",
+            params.len(),
+            args.len()
+        )));
+    }
+    for (p, value) in params.iter().zip(args) {
+        require(p, value)?;
+    }
+    Ok(result.clone())
+}
+
+struct Symbol {
+    name: String,
+    typ: Type,
+    mutable: bool,
+}
+
+struct Inference<'a> {
+    exprs: &'a [Expr],
+    names: Vec<Symbol>,
+    start: usize,
+    depth: usize,
+    returns: Vec<Type>,
+    expected: Option<Type>,
+}
+
+pub fn report(program: &Program) -> Res<()> {
+    let mut pass = Inference {
+        exprs: &program.exprs,
+        names: Vec::new(),
+        start: 0,
+        depth: 0,
+        returns: Vec::new(),
+        expected: None,
+    };
+    pass.define("this", ty("Json"), false)?;
+    pass.body(&program.body)?;
+    // Print only once the entire input has passed.
+    for entry in &pass.names[1..] {
+        if !entry.name.contains('.') {
+            println!("{}: {}", entry.name, entry.typ.canonical());
+        }
+    }
+    Ok(())
+}
+
+impl<'a> Inference<'a> {
+    fn find(&self, name: &str) -> Option<&Symbol> {
+        self.names.iter().rev().find(|s| s.name == name)
+    }
+
+    fn lookup(&self, name: &str) -> Res<&Symbol> {
+        self.find(name)
+            .ok_or_else(|| Fault::new("NameError", &format!("unknown name '{name}'")))
+    }
+
+    fn define(&mut self, name: &str, typ: Type, mutable: bool) -> Res<()> {
+        if self.names[self.start..].iter().any(|s| s.name == name) {
+            return Err(Fault::new(
+                "NameError",
+                &format!("'{name}' is already declared in this scope"),
+            ));
+        }
+        self.names.push(Symbol {
+            name: name.to_string(),
+            typ,
+            mutable,
+        });
+        Ok(())
+    }
+
+    fn annotation(&self, t: &Type) -> Res<()> {
+        if t.args.is_empty()
+            && (matches!(t.name.as_str(), "Function" | "Task")
+                || self.find(&format!("{}.this", t.name)).is_some())
+        {
+            return Ok(());
+        }
+        types::validate(t)
+    }
+
+    fn scoped(&mut self, params: &[(String, Type)], body: &Body) -> Res<()> {
+        let start = self.start;
+        self.start = self.names.len();
+        for (name, t) in params {
+            self.define(name, param(t), false)?;
+        }
+        self.body(body)?;
+        self.names.truncate(self.start);
+        self.start = start;
+        Ok(())
+    }
+
+    fn function(&mut self, params: &[(String, Type)], result: &Type, body: &Body) -> Res<Type> {
+        self.annotation(result)?;
+        for (_, t) in params {
+            self.annotation(t)?;
+        }
+        let outer = self.expected.replace(result.clone());
+        let returns = std::mem::take(&mut self.returns);
+        self.scoped(params, body)?;
+        if falls_through(body) {
+            if self.returns.is_empty() {
+                require(result, &ty("Unit"))?;
+            }
+            self.returns.push(ty("Unit"));
+        }
+        let value = if result.name.is_empty() {
+            common(&self.returns)
+        } else {
+            result.clone()
+        };
+        self.returns = returns;
+        self.expected = outer;
+        Ok(signature(params, value))
+    }
+
+    fn body(&mut self, body: &Body) -> Res<()> {
+        for stmt in body {
+            self.statement(stmt).map_err(|e| e.at(stmt.line))?;
+        }
+        Ok(())
+    }
+
+    fn statement(&mut self, stmt: &Stmt) -> Res<()> {
+        match &stmt.action {
+            Action::Declare(mode, name, annotation, id) => {
+                self.annotation(annotation)?;
+                if matches!(mode.as_str(), "var" | "val") {
+                    let actual = self.expr(*id)?;
+                    require(annotation, &actual)?;
+                    let t = if annotation.name.is_empty() {
+                        actual
+                    } else {
+                        annotation.clone()
+                    };
+                    self.define(name, t, mode == "var")?;
+                } else {
+                    // The initializer is a hint or a decision request. Its
+                    // type does not constrain the type of the oracle answer.
+                    self.define(name, param(annotation), false)?;
+                    self.expr(*id)?;
+                }
+            }
+            Action::Assign(name, id) => {
+                let v = self.expr(*id)?;
+                let slot = self.lookup(name)?;
+                if !slot.mutable {
+                    return Err(Fault::ty(&format!("'{name}' is immutable")));
+                }
+                require(&slot.typ, &v)?;
+            }
+            Action::Eval(id) | Action::Throw(id) => {
+                self.expr(*id)?;
+            }
+            Action::Return(id) => {
+                let t = self.expr(*id)?;
+                let Some(expected) = &self.expected else {
+                    return Err(Fault::ty("return outside a function"));
+                };
+                require(expected, &t)?;
+                self.returns.push(t);
+            }
+            Action::While(id, body) | Action::If(id, body, _) => {
+                require(&ty("Bool"), &self.expr(*id)?)?;
+                self.scoped(&[], body)?;
+                if let Action::If(_, _, other) = &stmt.action {
+                    self.scoped(&[], other)?;
+                }
+            }
+            Action::For(name, id, body) => {
+                let list = self.expr(*id)?;
+                require(&ty("List"), &list)?;
+                self.scoped(&[(name.clone(), arg(&list, 0))], body)?;
+            }
+            Action::Try(body, name, handler) => {
+                self.scoped(&[], body)?;
+                self.scoped(&[(name.clone(), ty("Exception"))], handler)?;
+            }
+            Action::With(kind, id, body) => {
+                let v = self.expr(*id)?;
+                if kind == "model" {
+                    require(&ty("String"), &v)?;
+                } else {
+                    builtins::numeric(&v)?;
+                }
+                self.scoped(&[], body)?;
+            }
+            Action::Function(name, params, t, body) => {
+                let index = self.names.len();
+                self.define(name, signature(params, param(t)), false)?;
+                self.names[index].typ = self.function(params, t, body)?;
+            }
+            Action::Class(name, fields, methods) => {
+                self.define(name, signature(fields, ty(name)), false)?;
+                let mut members = vec![("this".to_string(), ty(name))];
+                members.extend(fields.iter().cloned());
+                for stmt in methods {
+                    if let Action::Function(key, params, result, _) = &stmt.action {
+                        members.push((key.clone(), signature(params, param(result))));
+                    }
+                }
+                let base = self.names.len();
+                for (key, t) in &members {
+                    self.define(&format!("{name}.{key}"), param(t), false)?;
+                }
+                let start = self.start;
+                self.start = self.names.len();
+                for (key, t) in &members {
+                    self.define(key, param(t), false)?;
+                }
+                for (_, t) in fields {
+                    self.annotation(t)?;
+                }
+                for (i, stmt) in methods.iter().enumerate() {
+                    if let Action::Function(_, params, result, body) = &stmt.action {
+                        let f = self.function(params, result, body).map_err(|e| e.at(stmt.line))?;
+                        let slot = fields.len() + 1 + i;
+                        self.names[base + slot].typ = f.clone();
+                        self.names[self.start + slot].typ = f;
+                    }
+                }
+                self.names.truncate(self.start);
+                self.start = start;
+            }
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self, id: Id) -> Res<Type> {
+        if self.depth >= 128 {
+            return Err(Fault::ty("expression nesting limit exceeded"));
+        }
+        self.depth += 1;
+        let result = self
+            .form(id)
+            .and_then(|t| {
+                let mut remaining = 4096;
+                bounded(&t, 0, &mut remaining)?;
+                Ok(t)
+            })
+            .map_err(|e| e.at(self.exprs[id].line));
+        self.depth -= 1;
+        result
+    }
+
+    fn forms(&mut self, ids: &[Id]) -> Res<Vec<Type>> {
+        ids.iter().map(|id| self.expr(*id)).collect()
+    }
+
+    fn form(&mut self, id: Id) -> Res<Type> {
+        let exprs = self.exprs;
+        Ok(match &exprs[id].form {
+            Form::Name(name) => self.lookup(name)?.typ.clone(),
+            Form::Quoted(_) => ty("String"),
+            Form::Number(n) => ty(if n.contains('.') { "Float" } else { "Int" }),
+            Form::Constant(c) => ty(if c == "null" { "Unit" } else { "Bool" }),
+            Form::Collapse(v) => self.expr(*v)?,
+            Form::List(items) => generic("List", vec![common(&self.forms(items)?)]),
+            Form::Index(receiver, key) => builtins::index(&self.expr(*receiver)?, &self.expr(*key)?)?,
+            Form::Unary(op, id) => {
+                let t = self.expr(*id)?;
+                if op == "!" {
+                    require(&ty("Bool"), &t)?;
+                    ty("Bool")
+                } else {
+                    builtins::numeric(&t)?;
+                    t
+                }
+            }
+            Form::Binary(op, left, right) => {
+                builtins::binary(op, self.expr(*left)?, self.expr(*right)?)?
+            }
+            Form::Lambda(params, body) => self.function(params, &Type::default(), body)?,
+            Form::Attribute(receiver, key) => {
+                let t = self.expr(*receiver)?;
+                match self.find(&format!("{}.{key}", t.name)) {
+                    Some(v) => v.typ.clone(),
+                    None => builtins::field(&t, key)?,
+                }
+            }
+            Form::Call(target, ids) => {
+                let args = self.forms(ids)?;
+                match &exprs[*target].form {
+                    Form::Name(name) if builtins::known(name) => builtins::call(name, &args)?,
+                    Form::Attribute(receiver, key) => {
+                        let t = self.expr(*receiver)?;
+                        match self.find(&format!("{}.{key}", t.name)) {
+                            Some(v) => invoke(&v.typ, &args)?,
+                            None => builtins::method(&t, key, &args)?,
+                        }
+                    }
+                    _ => invoke(&self.expr(*target)?, &args)?,
+                }
+            }
+        })
+    }
+}

@@ -34,15 +34,18 @@ uses plain Rattle with contracts on budget reservation, explanation eligibility
 and acceptance of an escalation attempt. Those contracts do not establish that
 a model's answer is correct, that its confidence is calibrated, or that the
 whole interpreter implements the [language specification](language.md).
-The tests compare observable behavior with the independent Python implementation.
+The tests compare shared syntax with the independent Python implementation
+and exercise [Rattle extensions](language.md#rattle-language-extensions)
+in the interpreter and generated Rust.
 The emitter test requires Cargo with the [native dependencies](rust.md) cached.
 
 ## Pick an entry point
 
 | Command | What it runs |
 | --- | --- |
-| `build/purrhaps file.prr` | Standalone offline Rattle engine. Takes a file or stdin, `--check`, `--stats`, `--seed` and `--max-calls`. Use `--rust-source` to print the generated Rust. Ignores manifests. |
-| `./prr file.prr` | Rattle engine with the same project discovery and command-line options as `python3 -m purrhaps`. Requires Python 3.11+. |
+| `build/purrhaps file.prr` | Standalone offline Rattle engine. Takes a file or stdin, `--check`, `--types`, `--stats`, `--seed` and `--max-calls`. Use `--rust-source` to print the generated Rust. Ignores manifests. |
+| `./prr file.prr` | Rattle engine with project discovery, adapters and Cargo packaging. Requires Python 3.11+. |
+| `build/purrhaps --repl` or `./prr --repl` | Interactive offline session or hosted session with project and adapter options. |
 | `python3 -m purrhaps file.prr` | Reference Python interpreter and emitter. Also available as `purrhaps` after pip installation. |
 
 The installed `prr` script looks for the binary in the checkout, then for
@@ -71,8 +74,9 @@ runs during parsing or emission.
 * Rattle uses the native signed 64-bit integer range and demo generator.
   A nonzero-temperature demo may disagree with Python. Random terminal choices
   use a separate SplitMix64 stream in all three engines.
-* Static type checking remains the cat's problem. `--check` parses only.
-  An annotation on a deferred value is checked when the recipe is forced.
+* `--check` resolves imports and parses only. `--types` also infers types
+  without execution. An annotation on a deferred value is checked when
+  the recipe is forced.
 * The evaluator bounds recursive calls and expression depth. Very deeply
   nested programs can fail sooner than in Python. These limits and the
   oracle budget do not sandbox a program or an operator-selected command.

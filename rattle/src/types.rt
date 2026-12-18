@@ -2,7 +2,7 @@
 use crate::syntax::Type;
 use crate::{Fault, J, Res};
 
-fn fields(name: &str) -> Vec<(&'static str, &'static str)> {
+pub fn fields(name: &str) -> Vec<(&'static str, &'static str)> {
     match name {
         "Human" => vec![("lastMessage", "String")],
         "Message" => vec![("role", "String"), ("content", "String")],
@@ -37,7 +37,7 @@ pub fn construct(name: &str, values: &[J]) -> Res<J> {
     Ok(data)
 }
 
-fn validate(t: &Type) -> Res<()> {
+pub fn validate(t: &Type) -> Res<()> {
     let arity = match t.name.as_str() {
         "List" => 1,
         "Pair" | "Map" => 2,
@@ -55,6 +55,18 @@ fn validate(t: &Type) -> Res<()> {
         return Err(Fault::ty("Map keys must be String"));
     }
     Ok(())
+}
+
+// Closures and class instances live outside the JSON data domain.
+pub fn nominal(actual: &str, t: &Type) -> Res<()> {
+    if (actual == t.name || matches!(t.name.as_str(), "" | "Any")) && t.args.is_empty() {
+        Ok(())
+    } else {
+        Err(Fault::ty(&format!(
+            "value: expected {}, got {actual}",
+            t.canonical()
+        )))
+    }
 }
 
 pub fn check(v: &J, t: &Type) -> Res<()> {

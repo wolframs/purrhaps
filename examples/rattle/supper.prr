@@ -1,0 +1,23 @@
+// Two cats count the treats independently. Both would like a second opinion.
+import "cat.prr"
+
+val miso = Cat("Miso", 6)
+val tofu = Cat("Tofu", 8)
+val count = { bowls: List<Int> ->
+    var total = 0
+    for (n in bowls) total = total + n
+    total
+}
+
+val first = async(miso.order(count([1, 2, 3])))
+val second = async(tofu.order(count([3, 4])))
+
+print(await(first))
+try {
+    print(await(second))
+} catch (e) {
+    print(e.message)
+    var treats = 7
+    while (treats < tofu.appetite) treats = treats + 1
+    print(tofu.order(treats))
+}

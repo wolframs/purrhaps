@@ -1,0 +1,93 @@
+//! Each completed input appends only its new expressions to the live runtime.
+//! In particular, recovering from a fault must never replay a previous call.
+use crate::runtime::Runtime;
+use crate::syntax::input;
+use crate::{Fault, J, Res, receive, send, text};
+use std::io::{self, IsTerminal, Write};
+
+fn read(host: bool, more: bool) -> Res<Option<String>> {
+    if host {
+        send(J::List(vec![text("prompt"), J::Bool(more)]))?;
+        return match receive()?.field("line") {
+            J::Null => Ok(None),
+            J::Str(line) => Ok(Some(line)),
+            _ => Err(Fault::new("IOError", "invalid input line")),
+        };
+    }
+    if io::stdin().is_terminal() {
+        print!("{}", if more { "...  " } else { "prr> " });
+        io::stdout()
+            .flush()
+            .map_err(|_| Fault::new("IOError", "cannot write prompt"))?;
+    }
+    let mut line = String::new();
+    let n = io::stdin()
+        .read_line(&mut line)
+        .map_err(|_| Fault::new("IOError", "cannot read stdin"))?;
+    Ok(if n == 0 { None } else { Some(line) })
+}
+
+pub fn run(config: J, host: bool, stats: bool) -> Res<()> {
+    let mut runtime = Runtime::new(Vec::new(), config, host)?;
+    let mut imports = input::Imports::default();
+    let mut buffer = String::new();
+    let mut base = 0;
+    let mut first_line = 1;
+    while let Some(line) = read(host, !buffer.is_empty())? {
+        match line.trim() {
+            ":quit" | ":q" => {
+                buffer.clear();
+                break;
+            }
+            ":cancel" => {
+                buffer.clear();
+                continue;
+            }
+            ":help" => {
+                eprintln!(
+                    "Enter Purrhaps statements or an expression. :cancel clears unfinished input. :quit exits."
+                );
+                continue;
+            }
+            "" if buffer.is_empty() => continue,
+            _ => (),
+        }
+        buffer.push_str(&line);
+        if !line.ends_with('\n') {
+            buffer.push('\n');
+        }
+        if input::incomplete(&buffer) {
+            continue;
+        }
+        let mut pending = imports.clone();
+        let parsed = pending.expand(&buffer, "-").and_then(|source| {
+            let program = input::chunk(&source, first_line, base)?;
+            Ok((source, program))
+        });
+        buffer.clear();
+        let (source, program) = match parsed {
+            Ok(p) => p,
+            Err(e) => {
+                e.report();
+                continue;
+            }
+        };
+        imports = pending;
+        first_line += source.bytes().filter(|c| *c == b'\n').count();
+        if host {
+            send(J::List(vec![text("append"), J::Str(source)]))?;
+        }
+        base += program.exprs.len();
+        runtime.append(program.exprs);
+        if let Err(e) = runtime.interactive(&program.body) {
+            e.report();
+        }
+    }
+    if stats {
+        crate::report_stats(&runtime);
+    }
+    if !buffer.is_empty() {
+        return Err(Fault::new("SyntaxError", "unfinished REPL input"));
+    }
+    Ok(())
+}

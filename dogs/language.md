@@ -20,12 +20,88 @@ Arithmetic accepts numbers; `+` also concatenates two strings. `/` uses floating
 point division. There is no implicit string/number coercion in arithmetic.
 Both Boolean operands are evaluated; `&&` and `||` do not short-circuit.
 
-Name lookup is lexical. Declarations are immutable and may shadow names in outer
-scopes. Redeclaration in the same scope is an error. Function declarations capture
+Name lookup is lexical. Declarations may shadow names in outer scopes.
+Redeclaration in the same scope is an error. Function declarations capture
 their lexical environment. Calls create a fresh scope and check arity. `return`
-exits a function; falling off its end returns `null`. Functions are not first-class.
-Intrinsic and library names are reserved call targets. Member calls dispatch to
-the deterministic library; arbitrary methods and first-class functions are absent.
+exits a function. Falling off its end returns `null`. Intrinsic and library names
+are reserved call targets.
+
+## Rattle language extensions
+
+The following features work in the Rattle interpreter and in the native Rust it
+emits. The Python reference frontend implements the earlier language subset.
+See [supper.prr](../examples/rattle/supper.prr) for a runnable example.
+
+### Imports
+
+Write `import "lib/cat.prr"` on its own top-level line. Paths are relative to
+the importing file, or to the current directory for stdin and the REPL.
+The loader expands each canonical file once, in source order. The program and
+its imports share a namespace. A duplicate import contributes a blank line.
+Missing files, cycles and excessive depth fail before execution. Emitted
+programs contain the expanded code and run without the imported files.
+
+Line numbers for evaluation and citations refer to the expanded program.
+An external oracle receives this source, including imported code. In a REPL
+it receives all successfully parsed submissions through the current one.
+
+### Variables, loops and calls
+
+- `var n: Int = 0` allows `n = n + 1`. Assignment changes the nearest binding
+  and preserves any annotation. Other declarations, parameters, fields and
+  iteration variables are immutable. An unannotated `var` can change type
+  at runtime. The optional inference pass flags incompatible assignments.
+- `while (test) { ... }` checks a Boolean with the same confidence gate as
+  `if`. `for (x in items) { ... }` collapses a list once. Each element
+  inherits the snapshot's evidence. Each iteration gets a fresh body scope,
+  including a fresh reading scope for `perhaps`. A `return` inside a loop
+  exits the enclosing function.
+- Functions are values. `val inc = { x: Int -> x + 1 }` captures lexical
+  bindings including later assignments. A lambda returns its final expression
+  implicitly. `{ -> 42 }` and `{ 42 }` both take zero arguments.
+- `class Cat(val name: String) { fun greet() { return "hi " + this.name } }`
+  declares a constructor. Call `Cat("Miso")` to create an instance. Fields
+  allow an optional `val` prefix. Class bodies contain methods. Reading
+  `cat.greet` produces a bound function that keeps its receiver.
+- Instance, function and task values can cross function boundaries. Use a
+  class name, `Function` or `Task` for a runtime annotation. Use JSON data
+  for collections, oracle requests and printed output.
+
+### Exceptions and tasks
+
+`throw expression` collapses the expression and raises an `Exception` with
+its displayed value as the message. `try { ... } catch (e) { ... }` handles
+runtime faults including failed confidence gates. The handler can read
+`e.kind`, `e.message` and `e.line`. A return crosses the handler normally.
+Earlier assignments, output and consumed oracle calls remain in effect.
+Syntax, import and static diagnostics happen before execution.
+
+`async(expr)` immediately starts a thread with an isolated copy of lexical
+bindings. Functions and methods run against that copy. Only a concrete data
+sample can be returned. Printing, nested workers, reading a captured task
+or lazy value, and forcing a new recipe are unavailable in the worker.
+Freeze uncertain input first with `sample(x)` or `x!!`. The worker preserves
+the sample's evidence through ordinary operations. `await(task)` joins on
+first use and remembers either the result or the fault. Unawaited work can
+end when the process exits.
+
+### Static inference and interactive input
+
+`--types` checks the parsed program without running it. It infers local
+bindings, list elements, record fields, function results and task results,
+then prints top-level types. In `Function<A,B,R>`, the last type is the
+result. `Task<R>` describes what `await` returns. These inferred signatures
+are display forms. Runtime `Function` and `Task` annotations take no type
+arguments. Inference is conservative and follows declaration order.
+Unannotated oracle answers, untyped parameters and mixed collections
+can leave types as `Any`. This pass does not predict confidence, effects
+or the validity of every possible runtime value.
+
+`--repl` appends new code to a single live module. Enter a complete
+statement, an expression or a multiline block. A bare data expression
+forces and displays a sample. Declarations remain lazy where appropriate.
+The session preserves scopes, cached answers and its oracle budget across
+errors. Use `:help`, `:cancel`, `:quit` or `:q`.
 
 ## Values and recipes
 
@@ -147,5 +223,5 @@ answers; the hedge limit applies to each oracle answer, not that concatenation.
 
 An oracle-call budget bounds model calls, not arbitrary CPU usage. The interpreter
 is not a process sandbox. An external oracle command is operator-selected code.
-Use a fresh `Interpreter` instance for each source program; cross-program state
-and interactive incremental execution are not supported.
+Use a fresh Python `Interpreter` instance for each independent source program.
+Use the Rattle REPL for interactive execution.
