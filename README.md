@@ -22,6 +22,16 @@ from source. Allow several hours and read the [build requirements](dogs/rattle.m
 first. Later builds reuse that toolchain.
 
 ```sh
+make demo                    # Build and run The Case of the Missing Tuna
+./build/rattle-cats --repl   # Keep questioning the witnesses
+./build/rattle-cats --source # Read the embedded Purrhaps program
+```
+
+The [demo](dogs/demo.md) fits in a single offline Linux executable. Run
+`make demo-dist` to package it with editable examples under `dist/`.
+For the regular interpreter and Python launcher, build the standard target.
+
+```sh
 make rattle
 build/purrhaps examples/rattle_cats.prr --stats
 ./prr examples/rattle/supper.prr

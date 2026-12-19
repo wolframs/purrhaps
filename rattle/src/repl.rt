@@ -27,12 +27,9 @@ fn read(host: bool, more: bool) -> Res<Option<String>> {
     Ok(if n == 0 { None } else { Some(line) })
 }
 
-pub fn run(config: J, host: bool, stats: bool) -> Res<()> {
-    let mut runtime = Runtime::new(Vec::new(), config, host)?;
+pub fn run(runtime: &mut Runtime, host: bool, mut base: usize, mut first_line: usize) -> Res<()> {
     let mut imports = input::Imports::default();
     let mut buffer = String::new();
-    let mut base = 0;
-    let mut first_line = 1;
     while let Some(line) = read(host, !buffer.is_empty())? {
         match line.trim() {
             ":quit" | ":q" => {
@@ -82,9 +79,6 @@ pub fn run(config: J, host: bool, stats: bool) -> Res<()> {
         if let Err(e) = runtime.interactive(&program.body) {
             e.report();
         }
-    }
-    if stats {
-        crate::report_stats(&runtime);
     }
     if !buffer.is_empty() {
         return Err(Fault::new("SyntaxError", "unfinished REPL input"));

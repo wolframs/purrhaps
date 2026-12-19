@@ -1,4 +1,4 @@
-.PHONY: test demo check bootstrap rattle test-rattle
+.PHONY: test demo demo-build demo-dist check bootstrap rattle test-rattle
 
 BAZEL ?= ../build/bin/bazel
 
@@ -12,11 +12,18 @@ rattle: bootstrap
 test:
 	python3 -m unittest discover -s tests -v
 
-test-rattle: rattle
+test-rattle: rattle demo-build
 	python3 -m unittest discover -s tests -p 'test_rattle*.py' -v
 
-demo: rattle
-	./prr examples/hello.prr --stats
+demo-build: bootstrap
+	cd rattle && $(BAZEL) build //:rattle_cats
+	install -m755 rattle/bazel-bin/rattle_cats build/rattle-cats
+
+demo: demo-build
+	./build/rattle-cats --stats
+
+demo-dist: demo-build
+	./rattle/package-demo.sh
 
 check: rattle
 	@for source in examples/*.prr examples/rattle/*.prr examples/projects/*/*.prr; do ./prr "$$source" --check || exit; done

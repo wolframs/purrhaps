@@ -1,0 +1,52 @@
+// Rattle-cats · The case of the missing tuna
+// A tiny offline Purrhaps program. Try changing the seed or the witness statements.
+print("  /\\_/\\     PURRHAPS   /   RATTLE-CATS")
+print(" ( o.o )    The case of the missing tuna")
+print("  > ^ <     02:14   ·   Kitchen   ·   Offline demo")
+print()
+print("One empty shelf. Two witnesses. How many tins were there?")
+
+class Witness(val name: String, val rule: String) {
+    fun testify(counts: List<Int>) {
+        val note = { n: Int ->
+            if (n == 1) return "sticks to one story"
+            "requests a recount"
+        }
+        return "  " + name + "  " + rule + "   " + counts.joinToString(" / ") + "    " + note(counts.distinct().size)
+    }
+}
+
+// Read three times. Only Tofu's 'perhaps' caches the first answer in this scope.
+val miso = Witness("Miso", "maybe  ")
+val tofu = Witness("Tofu", "perhaps")
+maybe tins: Int = "6 tins of tuna"
+perhaps ledger: Int = "6 tins of tuna"
+val sightings = sample([tins, tins, tins])
+val records = sample([ledger, ledger, ledger])
+
+// Workers format frozen evidence. They cannot spend the shared oracle budget.
+val first = async(miso.testify(sightings))
+val second = async(tofu.testify(records))
+print(await(first))
+print(await(second))
+print()
+print("The receipt says 'kitty'. The doorman wrote 'feline'.")
+
+fun matchAlias(word: String) { return word ~= "kitty" }
+val clue = sample(matchAlias("feline"))
+print("  kitty ~= feline   ", clue, "   confidence", clue.confidence)
+if (clue) print("  Tofu: \"Same word. Could still be two cats.\"")
+
+// The detective is the interpreter itself. Low confidence stops the accusation.
+maybe detective: String = this
+val alibi = sample(detective)
+print()
+print("Miso: \"Detective, can you account for your own whereabouts?\"")
+try {
+    print("  Sworn statement:", alibi!!)
+} catch (e) {
+    print("  !! ", e.kind, " · ", alibi.confidence, "confidence")
+    print("  " + alibi.because)
+}
+print()
+print("Case dismissed. The evidence has been eaten.")

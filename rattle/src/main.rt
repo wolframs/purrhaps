@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod data;
+mod embedded;
 mod emit;
 mod infer;
 mod oracle;
@@ -14,7 +15,8 @@ mod syntax;
 mod types;
 
 use data::{J, text};
-use std::io::{self, Read, Write};
+use embedded::DEMO;
+use std::io::{self, IsTerminal, Read, Write};
 
 type Res<T> = Result<T, Fault>;
 
@@ -69,15 +71,19 @@ fn send(value: J) -> Res<()> {
 fn run() -> Res<()> {
     let mut file = String::new();
     let mut filename = None;
-    let mut config = object!("budget" => J::Int(1000), "seed" => text("0"));
+    let mut seed = None;
+    let mut budget = 1000;
     let mut check = false;
     let mut types = false;
     let mut interactive = false;
     let mut rust_source = false;
     let mut stats = false;
     let mut host = false;
-    let usage =
-        "purrhaps [FILE|-] [--check|--types|--rust-source|--repl] [--stats] [--seed N] [--max-calls N]";
+    let usage = if DEMO.is_some() {
+        "rattle-cats [--repl|--source|--types|--check|--rust-source] [--seed N] [--stats] [--max-calls N]\nRun the embedded mystery offline (seed 7). Pass FILE or - to run your own code."
+    } else {
+        "purrhaps [FILE|-] [--check|--types|--rust-source|--repl] [--stats] [--seed N] [--max-calls N]"
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -86,6 +92,11 @@ fn run() -> Res<()> {
                 return Ok(());
             }
             "--check" => check = true,
+            "--source" if std::env::args().count() == 2 => {
+                let source = DEMO.ok_or_else(|| Fault::new("Usage", usage))?;
+                print!("{source}");
+                return Ok(());
+            }
             "--types" => types = true,
             "--repl" => interactive = true,
             "--source-name" => filename = Some(args.next().ok_or_else(|| Fault::new("Usage", usage))?),
@@ -93,18 +104,17 @@ fn run() -> Res<()> {
             "--stats" => stats = true,
             "--host" => host = true,
             "--seed" | "--max-calls" => {
-                let value = args.next().ok_or_else(|| Fault::new("Usage", usage))?;
-                if let J::Map(fields) = &mut config {
-                    if arg == "--seed" {
-                        let seed = value.parse::<i64>().map_err(|_| Fault::new("Usage", usage))?;
-                        fields.insert("seed".to_string(), text(&(seed as u64).to_string()));
-                    } else {
-                        let max = value.parse::<i64>().map_err(|_| Fault::new("Usage", usage))?;
-                        if max < 1 {
-                            return Err(Fault::new("Usage", "max-calls must be positive"));
-                        }
-                        fields.insert("budget".to_string(), J::Int(max));
+                let value = args
+                    .next()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .ok_or_else(|| Fault::new("Usage", usage))?;
+                if arg == "--seed" {
+                    seed = Some(value as u64);
+                } else {
+                    if value < 1 {
+                        return Err(Fault::new("Usage", "max-calls must be positive"));
                     }
+                    budget = value;
                 }
             }
             _ if file.is_empty() && (!arg.starts_with('-') || arg == "-") => file = arg,
@@ -117,16 +127,23 @@ fn run() -> Res<()> {
     {
         return Err(Fault::new("Usage", usage));
     }
-    if host {
-        config = receive()?;
+    let demo = DEMO.filter(|_| file.is_empty() && !host);
+    let config = if host {
+        let config = receive()?;
         if let J::Str(name) = config.field("filename") {
             filename = Some(name);
         }
-    }
-    if interactive {
-        return repl::run(config, host, stats);
-    }
-    let raw = if host {
+        config
+    } else {
+        let seed = seed.unwrap_or(if demo.is_some() { 7 } else { 0 });
+        object!("budget" => J::Int(budget), "seed" => J::Str(seed.to_string()))
+    };
+    let raw = if let Some(source) = demo {
+        file = "demo.prr".to_string();
+        source.to_string()
+    } else if interactive {
+        String::new()
+    } else if host {
         config.field("source").string()?.to_string()
     } else if file.is_empty() || file == "-" {
         file = "-".to_string();
@@ -154,8 +171,21 @@ fn run() -> Res<()> {
     if host && source != raw {
         send(J::List(vec![text("source"), J::Str(source)]))?;
     }
+    let base = program.exprs.len();
     let mut rt = runtime::Runtime::new(program.exprs, config, host)?;
-    let result = rt.run(&program.body);
+    let result = rt.run(&program.body).and_then(|_| {
+        if interactive {
+            if demo.is_some() && io::stdin().is_terminal() {
+                eprintln!("\nTry   tins   ·   ledger.owner   ·   matchAlias(\"dog\")   ·   :quit");
+            }
+            repl::run(&mut rt, host, base, raw.lines().count() + 1)
+        } else {
+            if demo.is_some() && io::stdout().is_terminal() {
+                eprintln!("\nPlay with the evidence using --repl or read the program with --source.");
+            }
+            Ok(())
+        }
+    });
     if stats {
         report_stats(&rt);
     }

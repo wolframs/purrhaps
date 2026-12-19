@@ -4,3 +4,9 @@ rattle_binary(
     name = "purrhaps",
     deps = ["@rattle//library/std"],
 )
+
+rattle_binary(
+    name = "rattle_cats",
+    crate_features = ["demo"],
+    deps = ["@rattle//library/std"],
+)
