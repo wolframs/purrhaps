@@ -296,7 +296,7 @@ impl<'a> Inference<'a> {
             }
             Action::With(kind, id, body) => {
                 let v = self.expr(*id)?;
-                if kind == "model" {
+                if kind == "model" || kind == "perspective" {
                     require(&ty("String"), &v)?;
                 } else {
                     builtins::numeric(&v)?;

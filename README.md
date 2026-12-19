@@ -134,6 +134,38 @@ budget. A bare expression displays its value. Use `:cancel` to discard an
 unfinished block and `:quit` to leave. See the [language guide](dogs/language.md)
 for import paths, scopes and error handling.
 
+## The cat has updated her priors
+
+Miso thought the wind tipped over the food bowl. Then she saw the paw prints.
+
+```kotlin
+belief culprit: String = prior(["wind", "cat"], [0.8, 0.2])
+with perspective("Miso") {
+    revise(culprit, [0.01, 0.99])
+    print(culprit!!, culprit.confidence)   // cat 0.9611650485436893
+    try {
+        revise(culprit, [0, 0])
+    } catch (e) {
+        print(e.kind)                      // BayesianUpdateException
+    }
+    print(culprit!!, history(culprit).size) // cat 2
+}
+with perspective("Tofu") { print(culprit!!) } // wind
+```
+
+Run `./prr examples/rattle/priors.prr --stats` offline. Miso's impossible
+observation leaves her last good posterior intact. Tofu has his own history.
+
+For a decision model, initialize a `belief` with `DecisionInput(...)` and
+`revise` just the question that new evidence bears on. A `recordOf` keeps
+each field's confidence independent. Use `with confidence(0.55)` for a
+tentative guess and keep the usual 0.8 gate for action.
+
+The [beliefs and sessions guide](dogs/beliefs.md) covers both kinds of
+revision, the probability math, and the Python `RattleSession` API for
+multi-turn programs. Checkpoint replay reuses recorded model replies.
+These features use the Rattle frontend.
+
 ## Enter Rust-land
 
 ```sh

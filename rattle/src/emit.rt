@@ -153,7 +153,9 @@ impl<'a> Emitter<'a> {
                 let value = self.expr(*x, 0)?;
                 let k = quoted(name);
                 let typ = quoted(&t.canonical());
-                if mode == "escalate" {
+                if mode == "belief" {
+                    format!("rt.belief(scope, {k}, {typ}, {value}, {line}, {x})?; Ok(None)")
+                } else if mode == "escalate" {
                     format!("rt.escalate(scope, {k}, {typ}, {value}, {line})?; Ok(None)")
                 } else {
                     format!(

@@ -384,7 +384,7 @@ impl Parser {
         self.enter()?;
         let line = self.token().line;
         let action = match self.word() {
-            "val" | "var" | "maybe" | "perhaps" | "definitely" => {
+            "val" | "var" | "maybe" | "perhaps" | "definitely" | "belief" => {
                 let mut mode = self.identifier()?;
                 let name = self.identifier()?;
                 let typ = self.annotation()?;
@@ -460,8 +460,13 @@ impl Parser {
             }
             "with" => {
                 self.i += 1;
-                if !matches!(self.word(), "temperature" | "model") {
-                    return Err(self.error("expected 'temperature' or 'model' after 'with'"));
+                if !matches!(
+                    self.word(),
+                    "temperature" | "model" | "confidence" | "perspective"
+                ) {
+                    return Err(self.error(
+                        "expected 'temperature', 'model', 'confidence' or 'perspective' after 'with'",
+                    ));
                 }
                 Action::With(self.identifier()?, self.parenthesized()?, self.block()?)
             }
@@ -539,7 +544,23 @@ impl Parser {
                 self.expect("]")?;
                 Form::Index(left, index)
             } else if self.eat("(") {
-                Form::Call(left, self.args(")")?)
+                let args = self.args(")")?;
+                if matches!(&self.exprs[left - self.base].form, Form::Name(n) if n == "recordOf") {
+                    // Preserve each operand before ordinary pair construction combines its evidence.
+                    let mut fields = Vec::new();
+                    for arg in args {
+                        match &self.exprs[arg - self.base].form {
+                            Form::Binary(op, k, v) if op == "to" => {
+                                fields.push(*k);
+                                fields.push(*v);
+                            }
+                            _ => return Err(self.error("recordOf expects key to value entries")),
+                        }
+                    }
+                    Form::Call(left, fields)
+                } else {
+                    Form::Call(left, args)
+                }
             } else {
                 let prec = precedence(self.word());
                 if prec < min {

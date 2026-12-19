@@ -1,0 +1,30 @@
+// The bowl is empty. The dog has an alibi.
+belief culprit: String = prior(["wind", "cat"], [0.8, 0.2])
+belief motive: String = prior(["hunger", "science"], [0.55, 0.45])
+
+with perspective("Miso") {
+    val before = sample(culprit)
+    print("Miso suspects", before!!)
+
+    // P(muddy paw prints | wind), P(muddy paw prints | cat)
+    revise(culprit, [0.01, 0.99])
+    val report = recordOf("who" to culprit, "why" to motive)
+    print("After the paw prints:", report.who!!, report.who.confidence)
+    try {
+        print("Motive:", report.why!!)
+    } catch (e) {
+        print(e.kind, "The motive is still a mystery.")
+    }
+    with confidence(0.55) { print("Working theory:", report.why!!) }
+
+    // Both hypotheses rule out the bowl filing its own police report.
+    try {
+        revise(culprit, [0, 0])
+    } catch (e) {
+        print(e.kind, e.message)
+    }
+    print("Still", culprit!!, "after", history(culprit).size, "accepted readings.")
+}
+with perspective("Tofu") {
+    print("Tofu never saw the prints. Tofu suspects", culprit!!)
+}

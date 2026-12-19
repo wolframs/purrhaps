@@ -154,11 +154,17 @@ impl Rt {
         let J::Array(items) = sample.data.take() else {
             return fail("TypeError", "for requires a list");
         };
-        for item in items {
+        let mut entries = std::mem::take(&mut sample.fields);
+        for (i, item) in items.into_iter().enumerate() {
             let captures = self.captures;
             let child = self.child(scope, "for");
-            let mut element = sample.clone();
-            element.data = item;
+            let element = if entries.is_empty() {
+                let mut element = sample.clone();
+                element.data = item;
+                element
+            } else {
+                entries.remove(&i.to_string()).unwrap()
+            };
             self.define(child, name, Binding::Value(V::Certain(element)))?;
             if let Some(value) = body(self, child)? {
                 return Ok(Some(value));
@@ -297,11 +303,15 @@ impl Rt {
         }
         let snapshot: Vec<_> = self.envs.iter().map(Snapshot::capture).collect();
         let next_label = self.next_label;
+        let threshold = self.threshold;
+        let perspective = self.perspective.clone();
         let worker = thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut rt = Rt::new("", 0, 0, vec![], Duration::ZERO);
                 rt.worker = true;
+                rt.threshold = threshold;
+                rt.perspective = perspective;
                 rt.envs = snapshot.into_iter().map(Snapshot::restore).collect();
                 rt.next_label = next_label;
                 match rt.eval(expr, scope)? {

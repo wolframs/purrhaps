@@ -3,6 +3,8 @@ use crate::{Fault, J, Res, policy, text};
 #[derive(Clone)]
 pub struct Sample {
     pub data: J,
+    // Independent snapshots by record key or chronological history index.
+    pub fields: std::collections::BTreeMap<String, Sample>,
     pub confidence: f64,
     pub gate: f64,
     pub reason: Option<String>,
@@ -16,6 +18,7 @@ impl Sample {
     pub fn plain(data: J) -> Self {
         Self {
             data,
+            fields: std::collections::BTreeMap::new(),
             confidence: 1.0,
             gate: 1.0,
             reason: None,
@@ -55,11 +58,22 @@ impl Sample {
         out
     }
 
-    pub fn collapse(&self) -> Res<()> {
-        if self.gate >= 0.8 {
+    pub fn plain_key(&self) -> bool {
+        self.gate == 1.0
+            && self.reason.is_none()
+            && self.decision == J::Null
+            && self.resolution == J::Null
+    }
+
+    pub fn collapse(&self, threshold: f64) -> Res<()> {
+        if self.gate >= threshold {
             return Ok(());
         }
-        let mut message = format!("confidence {:.2} is below 0.80", self.confidence);
+        let mut message = if format!("{:.2}", self.confidence) == format!("{threshold:.2}") {
+            format!("confidence {} is below {threshold}", self.confidence)
+        } else {
+            format!("confidence {:.2} is below {:.2}", self.confidence, threshold)
+        };
         if let Some(why) = &self.reason {
             message.push_str(": ");
             message.push_str(why);

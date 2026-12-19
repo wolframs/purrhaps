@@ -1,0 +1,58 @@
+//! Reuse the parsed program, oracle streams and beliefs across hosted turns.
+//! All lexical values (including ordinary perhaps caches) belong to one turn.
+use super::*;
+use crate::receive;
+
+impl Runtime {
+    pub fn session(&mut self, body: &[Stmt]) -> Res<()> {
+        send(J::List(vec![text("ready")]))?;
+        loop {
+            let packet = receive()?;
+            match packet.field("op").string()? {
+                "close" => return Ok(()),
+                "turn" => (),
+                _ => return Err(Fault::ty("unknown session operation")),
+            }
+            self.envs.truncate(1);
+            self.envs[0].names.truncate(1); // module's 'this'
+            self.envs[0].cached.clear();
+            self.lazy.clear();
+            self.serial = 0;
+            self.captures = 0;
+            self.input = packet.field("input");
+            self.perspective = packet.field("perspective").string()?.to_string();
+            self.outputs = Some(Vec::new());
+            // A revision only appends. Keep lengths, not a deep copy of the past.
+            let mark: BTreeMap<_, _> = self
+                .beliefs
+                .iter()
+                .map(|(key, readings)| (key.clone(), readings.len()))
+                .collect();
+            let result = self.run(body);
+            let calls = J::Int(self.oracles.calls as i64);
+            let outputs = J::List(self.outputs.take().unwrap());
+            match result {
+                Ok(()) => send(J::List(vec![text("result"), outputs, calls]))?,
+                Err(e) => {
+                    // External calls have already happened and still count.
+                    self.beliefs.retain(|key, readings| {
+                        if let Some(n) = mark.get(key) {
+                            readings.truncate(*n);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    let line = e.line.map(|n| J::Int(n as i64)).unwrap_or(J::Null);
+                    send(J::List(vec![
+                        text("error"),
+                        text(&e.kind),
+                        text(&e.message),
+                        line,
+                        calls,
+                    ]))?;
+                }
+            }
+        }
+    }
+}

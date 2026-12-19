@@ -32,6 +32,14 @@ The following features work in the Rattle interpreter and in the native Rust it
 emits. The Python reference frontend implements the earlier language subset.
 See [supper.prr](../examples/rattle/supper.prr) for a runnable example.
 
+### Beliefs and turns
+
+A `belief` starts with a bounded `DecisionInput` or an explicit `prior`.
+`revise` appends one successful reading and `history` returns the readings in
+order. `with perspective(name)` selects whose history is active. Each
+`recordOf` field keeps its own evidence. See [beliefs and sessions](beliefs.md)
+for the full rules, including `input()`, `emit(value)` and checkpoint replay.
+
 ### Imports
 
 Write `import "lib/cat.prr"` on its own top-level line. Paths are relative to
@@ -160,7 +168,9 @@ language recursion diagnostic. This interpreter does not attempt cycle inference
 
 `!!` requires confidence at least 0.8 by default, except for an explicitly
 authorized random terminal result from escalation. It preserves the sample's score
-and provenance after collapse. The Python embedding API can set another threshold.
+and provenance after collapse. In Rattle and its native Rust output,
+`with confidence(t)` changes the gate for the dynamic extent of a block.
+The reference Python embedding API can set another threshold.
 Deterministic calculations inherit the minimum input confidence. Nested oracle
 reads and oracle equivalence use the minimum of input and answer confidence.
 This is a conservative propagation rule, not a statistical independence model.

@@ -69,6 +69,10 @@ be interpreted as a model request. The host adds source text, validates replies
 and discards decision rationales before returning data. No external provider
 runs during parsing or emission.
 
+Use [RattleSession](beliefs.md#host-a-program-from-python) to host repeated turns
+from Python. The engine parses once and retains beliefs, call counts and random
+streams. The host can replay a saved journal without invoking external providers.
+
 ## Behavioral details
 
 * Rattle uses the native signed 64-bit integer range and demo generator.

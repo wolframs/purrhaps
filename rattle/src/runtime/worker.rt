@@ -90,6 +90,9 @@ impl Runtime {
         }
         let id = ids[0];
         let serial = self.serial;
+        let threshold = self.threshold;
+        let perspective = self.perspective.clone();
+        let input = self.input.clone();
         let frames: Vec<Frame> = self.envs.iter().map(Frame::save).collect();
         let exprs = self.exprs.iter().map(|e| e.as_ref().clone()).collect();
         let worker = thread::Builder::new()
@@ -99,6 +102,9 @@ impl Runtime {
                 let mut rt = Runtime::new(exprs, config, false)?;
                 rt.envs = frames.into_iter().map(Frame::restore).collect();
                 rt.serial = serial;
+                rt.threshold = threshold;
+                rt.perspective = perspective;
+                rt.input = input;
                 rt.worker = true;
                 match rt.eval(id, scope)? {
                     Value::Ready(s) => Ok(s.as_ref().clone()),

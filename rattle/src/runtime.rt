@@ -5,8 +5,11 @@ use crate::sample::Sample;
 use crate::stdlib::{self, Op};
 use crate::syntax::{Action, Expr, Form, Id, Stmt, Type};
 use crate::{Fault, J, Res, send, text, types};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
+mod beliefs;
+mod session;
 mod worker;
 
 type Scope = usize;
@@ -62,6 +65,11 @@ pub struct Runtime {
     envs: Vec<Env>,
     lazy: Vec<Lazy>,
     pub oracles: Oracles,
+    threshold: f64,
+    perspective: String,
+    beliefs: BTreeMap<beliefs::Key, Vec<beliefs::Belief>>,
+    input: J,
+    outputs: Option<Vec<J>>,
     depth: usize,
     host: bool,
     worker: bool,
@@ -84,6 +92,11 @@ impl Runtime {
             envs: vec![module],
             lazy: Vec::new(),
             oracles: Oracles::new(config)?,
+            threshold: 0.8,
+            perspective: String::new(),
+            beliefs: BTreeMap::new(),
+            input: J::Null,
+            outputs: None,
             depth: 0,
             host,
             worker: false,
@@ -224,6 +237,14 @@ impl Runtime {
         }
         match &value {
             Value::Ready(s) => types::check(&s.data, typ)?,
+            // An alias or compatible parameter still names the same belief.
+            Value::Lazy(i)
+                if matches!(&self.lazy[*i].recipe,
+                Recipe::Read(mode, _, _, declared, _) if mode == "belief" &&
+                    (typ.name.is_empty() || typ == declared)) =>
+            {
+                ()
+            }
             Value::Lazy(_) => return Ok(self.defer(Recipe::Assert(value, typ.clone()), false)),
             Value::Task(_) => types::nominal("Task", typ)?,
             Value::Blocked => return value.available(),
@@ -276,6 +297,9 @@ impl Runtime {
                 Ok(s)
             }
             Recipe::Read(mode, lexical, id, typ, line) => {
+                if mode == "belief" {
+                    return self.initial(lexical, id, &typ, line, reader);
+                }
                 let value = self.eval(id, lexical)?;
                 let seed = self.force(&value, reader)?;
                 Ok(Rc::new(self.oracles.read(&mode, &seed, &typ, line)?))
@@ -294,6 +318,24 @@ impl Runtime {
                     samples.push(s);
                 }
                 let output = stdlib::apply(&op, &data)?;
+                if let Some(receiver) = samples.first().filter(|s| !s.fields.is_empty()) {
+                    let key = match &op {
+                        Op::Field(k) if !matches!(k.as_str(), "keys" | "values" | "size") => {
+                            Some(k.clone())
+                        }
+                        Op::Index => Some(data[1].display()),
+                        Op::Method(n) if n == "get" || n == "getOrNull" => Some(data[1].display()),
+                        Op::Method(n) if n == "first" => Some("0".into()),
+                        Op::Method(n) if n == "last" => Some((receiver.fields.len() - 1).to_string()),
+                        _ => None,
+                    };
+                    if let Some(s) = key.and_then(|k| receiver.fields.get(&k)) {
+                        if samples.len() == 1 || samples[1].plain_key() {
+                            return Ok(Rc::new(s.clone()));
+                        }
+                        return Ok(Rc::new(Sample::derived(output, &[s, &samples[1]], None)));
+                    }
+                }
                 let inputs: Vec<&Sample> = samples.iter().map(|s| s.as_ref()).collect();
                 Ok(Rc::new(Sample::derived(output, &inputs, None)))
             }
@@ -323,7 +365,7 @@ impl Runtime {
     fn condition(&mut self, id: Id, scope: Scope) -> Res<bool> {
         let v = self.eval(id, scope)?;
         let cond = self.force(&v, scope)?;
-        cond.collapse()?;
+        cond.collapse(self.threshold)?;
         match cond.data {
             J::Bool(b) => Ok(b),
             _ => Err(Fault::ty("expected Bool")),
@@ -382,15 +424,21 @@ impl Runtime {
             Action::For(name, id, body) => {
                 let value = self.eval(*id, scope)?;
                 let list = self.force(&value, scope)?;
-                list.collapse()?;
+                list.collapse(self.threshold)?;
                 // Keep all evidence from the single accepted list snapshot.
                 let mut element = list.as_ref().clone();
                 let items = std::mem::replace(&mut element.data, J::Null);
-                for item in items.list()? {
+                let mut entries = std::mem::take(&mut element.fields);
+                for (i, item) in items.list()?.iter().enumerate() {
                     let (envs, lazy, captures) = (self.envs.len(), self.lazy.len(), self.captures);
                     let child = self.child(scope, "for");
-                    element.data = item.clone();
-                    self.define(child, name, Binding::Data(Value::Ready(Rc::new(element.clone()))))?;
+                    let snapshot = if entries.is_empty() {
+                        element.data = item.clone();
+                        element.clone()
+                    } else {
+                        entries.remove(&i.to_string()).unwrap()
+                    };
+                    self.define(child, name, Binding::Data(Value::Ready(Rc::new(snapshot))))?;
                     if let Some(result) = self.block(body, child)? {
                         return Ok(Some(result));
                     }
@@ -400,7 +448,7 @@ impl Runtime {
             Action::Throw(id) => {
                 let value = self.eval(*id, scope)?;
                 let s = self.force(&value, scope)?;
-                s.collapse()?;
+                s.collapse(self.threshold)?;
                 return Err(Fault::new("Exception", &s.data.display()));
             }
             Action::Try(body, name, handler) => {
@@ -438,6 +486,29 @@ impl Runtime {
                     Value::Ready(s) => s,
                     _ => return Err(Fault::ty(&format!("{kind} needs a definite value; use !!"))),
                 };
+                if kind == "confidence" || kind == "perspective" {
+                    v.collapse(self.threshold)?;
+                    let old_threshold = self.threshold;
+                    let old_perspective = self.perspective.clone();
+                    if kind == "confidence" {
+                        let n = v.data.number()?;
+                        if !(0.0..=1.0).contains(&n) {
+                            return Err(Fault::ty("confidence must be between 0 and 1"));
+                        }
+                        self.threshold = n;
+                    } else {
+                        let who = v.data.string()?;
+                        if who.trim().is_empty() {
+                            return Err(Fault::ty("perspective must be a nonempty String"));
+                        }
+                        self.perspective = who.to_string();
+                    }
+                    let child = self.child(scope, kind);
+                    let result = self.block(body, child);
+                    self.threshold = old_threshold;
+                    self.perspective = old_perspective;
+                    return result;
+                }
                 let previous = self.oracles.settings.clone();
                 if kind == "model" {
                     self.oracles.select(&v.data)?;
@@ -494,7 +565,7 @@ impl Runtime {
             Form::Collapse(id) => {
                 let v = self.eval(*id, scope)?;
                 let s = self.force(&v, scope)?;
-                s.collapse()?;
+                s.collapse(self.threshold)?;
                 Ok(Value::Ready(s))
             }
             Form::Attribute(id, name) => {
@@ -583,6 +654,43 @@ impl Runtime {
     fn call(&mut self, name: &str, args: Vec<Value>, scope: Scope) -> Res<Value> {
         match name {
             "sample" => return Ok(Value::Ready(self.force(&args[0], scope)?)),
+            "recordOf" => return self.record(&args, scope),
+            "prior" => {
+                if args.len() != 2 {
+                    return Err(Fault::ty("prior expects options and probabilities"));
+                }
+                let options = self.force(&args[0], scope)?;
+                let probabilities = self.force(&args[1], scope)?;
+                let data = object!("hypotheses" => options.data.clone(), "probabilities" => probabilities.data.clone());
+                return Ok(Value::Ready(Rc::new(Sample::derived(
+                    data,
+                    &[&options, &probabilities],
+                    None,
+                ))));
+            }
+            "revise" | "history" => return self.belief_call(name, &args, scope),
+            "perspective" if args.is_empty() => return Ok(Value::plain(text(&self.perspective))),
+            "input" if args.is_empty() => return Ok(Value::plain(self.input.clone())),
+            "emit" if self.worker => {
+                return Err(Fault::new("AsyncError", "emit is unavailable inside async"));
+            }
+            "emit" if args.len() == 1 => {
+                let s = self.force(&args[0], scope)?;
+                let envelope = beliefs::entry(&s);
+                if let Some(outputs) = &mut self.outputs {
+                    outputs.push(envelope);
+                } else if self.host {
+                    send(J::List(vec![text("out"), text(&envelope.json())]))?;
+                } else {
+                    println!("{}", envelope.json());
+                }
+                return Ok(Value::plain(J::Null));
+            }
+            "input" | "emit" | "perspective" => {
+                return Err(Fault::ty(
+                    "expected input(), emit(value) or perspective() in the main runtime",
+                ));
+            }
             "hi" if args.is_empty() => return Ok(Value::plain(text("hi! 🐈\u{200d}⬛"))),
             "hi" => return Err(Fault::ty("hi() takes no arguments")),
             "await" => return Self::wait(&args),

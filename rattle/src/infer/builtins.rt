@@ -98,13 +98,44 @@ pub(super) fn field(t: &Type, key: &str) -> Res<Type> {
 }
 
 pub(super) fn known(name: &str) -> bool {
-    crate::stdlib::intrinsic(name) || matches!(name, "hi" | "print" | "async" | "await" | "sample")
+    crate::stdlib::intrinsic(name)
+        || matches!(
+            name,
+            "hi" | "print"
+                | "async"
+                | "await"
+                | "sample"
+                | "prior"
+                | "history"
+                | "revise"
+                | "recordOf"
+                | "input"
+                | "emit"
+                | "perspective"
+        )
 }
 
 pub(super) fn call(name: &str, args: &[Type]) -> Res<Type> {
     Ok(match (name, args.len()) {
         ("print", _) => ty("Unit"),
-        ("hi", 0) => ty("String"),
+        ("hi" | "perspective", 0) => ty("String"),
+        ("input", 0) => ty("Json"),
+        ("emit", 1) => ty("Unit"),
+        ("prior", 2) => {
+            require(&ty("List"), &args[0])?;
+            require(&ty("List"), &args[1])?;
+            ty("Json")
+        }
+        ("revise", 2) => args[0].clone(),
+        ("history", 1) => list(ty("Json")),
+        ("recordOf", _) => {
+            let mut types = Vec::new();
+            for entry in args.chunks(2) {
+                require(&ty("String"), &entry[0])?;
+                types.push(entry[1].clone());
+            }
+            generic("Map", vec![ty("String"), common(&types)])
+        }
         ("sample", 1) => args[0].clone(),
         ("async", 1) => generic("Task", args.to_vec()),
         ("await", 1) => {

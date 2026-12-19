@@ -49,6 +49,31 @@ class RattleNativeTests(unittest.TestCase):
         self.assertIn(f"calls={calls}\n", proc.stderr)
         return proc.stdout
 
+    def test_beliefs_and_revision_match_interpreter(self):
+        source = (ROOT / "examples/rattle/priors.prr").read_text() + """
+belief door: Bool = DecisionInput("Was the door open?", [true, false], "a breeze")
+print(door, door, history(door).size)
+fun refresh(b: Bool) { revise(b, "a gust") }
+val alias = door
+refresh(alias)
+for (reading in history(door)) { print(reading.decision.input.context) }
+print(history(door).size, history(door)[0].decision.input.context, history(door).last().decision.input.context)
+with perspective("Miso") {
+    print(door, history(door).size, history(culprit).first().confidence, history(culprit)[1].confidence)
+    val card = recordOf("who" to culprit, "why" to motive)
+    print(card["who"]!!, card.why.confidence, input())
+    print(await(async(perspective())))
+}
+try { print(motive!!) } catch (e) { print(e.kind) }
+emit(recordOf("door" to door, "motive" to motive))
+"""
+        interpreter = subprocess.run([ENGINE, "-"], text=True, input=source, cwd=ROOT,
+                                     capture_output=True, timeout=15)
+        self.assertEqual(interpreter.returncode, 0, interpreter.stderr)
+        self.assertIn("2 a breeze a gust", interpreter.stdout)
+        self.assertIn("BayesianUpdateException", interpreter.stdout)
+        self.assertEqual(self.run_native(source, calls=3), interpreter.stdout)
+
     def test_loops_and_assignment(self):
         source = """var n: Int = 0
 fun step(x: Int): Int { return x + 1 }

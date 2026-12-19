@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod data;
+mod bayes;
 mod embedded;
 mod emit;
 mod infer;
@@ -172,7 +173,11 @@ fn run() -> Res<()> {
         send(J::List(vec![text("source"), J::Str(source)]))?;
     }
     let base = program.exprs.len();
+    let session = host && config.field("session") == J::Bool(true);
     let mut rt = runtime::Runtime::new(program.exprs, config, host)?;
+    if session {
+        return rt.session(&program.body);
+    }
     let result = rt.run(&program.body).and_then(|_| {
         if interactive {
             if demo.is_some() && io::stdin().is_terminal() {

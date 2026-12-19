@@ -111,7 +111,10 @@ The native runtime supports the syntax of either frontend. Imports expand
 at generation time. The REPL and `--types` run in the Rattle frontend. Recipes preserve
 uncertainty through arithmetic, fields, arguments, and return values. Each reading
 scope has its own `perhaps` cache. `!!` and branches require confidence at least
-0.8. Native results validate oracle confidence and typed values before use; generative
+0.8 by default. [Beliefs](beliefs.md), independent fields and scoped thresholds
+work in generated Rust. A standalone executable runs one program with a null
+`input()` and writes each `emit` envelope as JSON. Native results validate
+oracle confidence and typed values before use. Generative
 results additionally validate citations and caveats. Decision values must match
 the supplied options and cannot expose `.because`.
 Temperature is restored when a block finishes, fails, or returns from a function.

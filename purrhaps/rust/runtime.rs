@@ -1,5 +1,9 @@
 #![allow(dead_code)] // Each generated program uses a different runtime subset.
 use serde_json::{json, Value as J};
+#[path = "bayes.rs"]
+mod bayes;
+#[path = "beliefs.rs"]
+mod beliefs;
 #[path = "language.rs"]
 mod language;
 #[path = "project.rs"]
@@ -10,7 +14,7 @@ use language::Task;
 use project::Project;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{Read, Write},
     process::{Command, Stdio},
     rc::Rc,
@@ -45,6 +49,7 @@ pub fn located<T>(result: Res<T>, line: usize) -> Res<T> {
 }
 #[derive(Clone)]
 pub struct Sample {
+    fields: BTreeMap<String, Sample>,
     data: J,
     confidence: f64,
     // Terminal random selection grants a gate permission, never confidence.
@@ -60,6 +65,7 @@ pub struct Sample {
 impl Sample {
     fn new(data: J) -> Self {
         Self {
+            fields: BTreeMap::new(),
             data,
             confidence: 1.,
             gate_confidence: 1.,
@@ -87,6 +93,7 @@ pub enum V {
     Unavailable,
 }
 pub struct Uncertain {
+    belief: Option<(usize, String, usize)>,
     recipe: Recipe,
     cached: bool,
     cache: HashMap<Scope, Sample>,
@@ -94,6 +101,7 @@ pub struct Uncertain {
 }
 fn maybe(recipe: impl Fn(&mut Rt, Scope) -> Res<Sample> + 'static, cached: bool) -> V {
     V::Maybe(Rc::new(RefCell::new(Uncertain {
+        belief: None,
         recipe: Rc::new(recipe),
         cached,
         cache: HashMap::new(),
@@ -121,6 +129,9 @@ struct Env {
     cached: Vec<std::rc::Weak<RefCell<Uncertain>>>,
 }
 pub struct Rt {
+    threshold: f64,
+    perspective: String,
+    beliefs: HashMap<(String, usize), Vec<beliefs::Reading>>,
     envs: Vec<Env>,
     next_label: usize,
     captures: usize,
@@ -367,6 +378,7 @@ fn typed(v: Sample, typ: &str) -> Res<Sample> {
 }
 pub fn literal(data: J, line: usize) -> V {
     V::Certain(Sample {
+        fields: BTreeMap::new(),
         data,
         confidence: 1.,
         gate_confidence: 1.,
@@ -435,6 +447,9 @@ impl Rt {
             Binding::Value(definite(json!({"self":"purrhaps"}))),
         );
         Self {
+            threshold: 0.8,
+            perspective: String::new(),
+            beliefs: HashMap::new(),
             envs: vec![Env {
                 label: "module".into(),
                 parent: None,
@@ -548,19 +563,20 @@ impl Rt {
     }
     pub fn collapse(&mut self, v: &V, scope: Scope) -> Res<V> {
         let s = self.force(v, scope)?;
-        if s.gate_confidence < 0.8 {
-            return fail(
-                "UncertaintyException",
+        if s.gate_confidence < self.threshold {
+            let mut message = if format!("{:.2}", s.confidence) == format!("{:.2}", self.threshold)
+            {
+                format!("confidence {} is below {}", s.confidence, self.threshold)
+            } else {
                 format!(
-                    "confidence {:.2} is below 0.80{}",
-                    s.confidence,
-                    if s.generative && s.decision.is_none() {
-                        format!(": {}", s.because)
-                    } else {
-                        String::new()
-                    }
-                ),
-            );
+                    "confidence {:.2} is below {:.2}",
+                    s.confidence, self.threshold
+                )
+            };
+            if s.generative && s.decision.is_none() {
+                message.push_str(&format!(": {}", s.because));
+            }
+            return fail("UncertaintyException", message);
         }
         Ok(V::Certain(s))
     }
@@ -578,6 +594,15 @@ impl Rt {
             V::Task(_) if matches!(typ, "Task" | "Task?") => Ok(v),
             V::Callable(_) if matches!(typ, "Function" | "Function?") => Ok(v),
             V::Certain(s) => Ok(V::Certain(typed(s, typ)?)),
+            V::Maybe(ref cell)
+                if cell
+                    .borrow()
+                    .belief
+                    .as_ref()
+                    .is_some_and(|(_, declared, _)| typ.is_empty() || typ == declared) =>
+            {
+                Ok(v)
+            }
             V::Maybe(_) => {
                 let t = typ.to_owned();
                 Ok(maybe(move |rt, s| typed(rt.force(&v, s)?, &t), false))
@@ -585,6 +610,51 @@ impl Rt {
             _ if matches!(typ, "" | "Any" | "Any?") => Ok(v),
             _ => fail("TypeError", format!("expected {typ}")),
         }
+    }
+    fn read_sample(
+        &mut self,
+        seed: Sample,
+        typ: &str,
+        line: usize,
+        decision_mode: bool,
+    ) -> Res<Sample> {
+        let mut answer = if decision_mode {
+            if seed.data.as_object().is_some_and(|m| {
+                m.len() == 3
+                    && ["question", "options", "context"]
+                        .iter()
+                        .all(|k| m.contains_key(*k))
+            }) {
+                typed(seed.clone(), "DecisionInput")?;
+                self.ask_decision(
+                    "decision",
+                    seed.data.clone(),
+                    typ,
+                    line,
+                    seed.data["options"].clone(),
+                )?
+            } else if seed.decision.is_some() {
+                return typed(seed, typ);
+            } else {
+                return fail("TypeError", "definitely requires a DecisionInput or an existing decision expression; meow with bounded options");
+            }
+        } else {
+            self.ask("read", seed.data.clone(), typ, line)?
+        };
+        answer.generative |= seed.generative;
+        if answer.decision.is_none() {
+            answer.decision = seed.decision.clone();
+        }
+        answer.confidence = answer.confidence.min(seed.confidence);
+        answer.gate_confidence = answer.gate_confidence.min(seed.gate_confidence);
+        answer.resolution = seed.resolution.clone();
+        answer.resolution_gate_confidence = seed.resolution_gate_confidence;
+        answer.citations = if decision_mode {
+            citations(&answer.citations, &seed.citations)
+        } else {
+            citations(&seed.citations, &answer.citations)
+        };
+        Ok(answer)
     }
     pub fn declare(
         &mut self,
@@ -605,43 +675,7 @@ impl Rt {
                 move |rt, reader| {
                     let input = rt.eval(expr, scope)?;
                     let seed = rt.force(&input, reader)?;
-                    let mut answer = if decision_mode {
-                        if seed.data.as_object().is_some_and(|m| {
-                            m.len() == 3
-                                && ["question", "options", "context"]
-                                    .iter()
-                                    .all(|k| m.contains_key(*k))
-                        }) {
-                            typed(seed.clone(), "DecisionInput")?;
-                            rt.ask_decision(
-                                "decision",
-                                seed.data.clone(),
-                                &t,
-                                line,
-                                seed.data["options"].clone(),
-                            )?
-                        } else if seed.decision.is_some() {
-                            return typed(seed, &t);
-                        } else {
-                            return fail("TypeError", "definitely requires a DecisionInput or an existing decision expression; meow with bounded options");
-                        }
-                    } else {
-                        rt.ask("read", seed.data.clone(), &t, line)?
-                    };
-                    answer.generative |= seed.generative;
-                    if answer.decision.is_none() {
-                        answer.decision = seed.decision.clone();
-                    }
-                    answer.confidence = answer.confidence.min(seed.confidence);
-                    answer.gate_confidence = answer.gate_confidence.min(seed.gate_confidence);
-                    answer.resolution = seed.resolution.clone();
-                    answer.resolution_gate_confidence = seed.resolution_gate_confidence;
-                    answer.citations = if decision_mode {
-                        citations(&answer.citations, &seed.citations)
-                    } else {
-                        citations(&seed.citations, &answer.citations)
-                    };
-                    Ok(answer)
+                    rt.read_sample(seed, &t, line, decision_mode)
                 },
                 mode == "perhaps",
             )
@@ -949,6 +983,7 @@ impl Rt {
                 data.push(v.data)
             }
             Ok(Sample {
+                fields: BTreeMap::new(),
                 data: op(data)?,
                 confidence,
                 gate_confidence,
@@ -1032,6 +1067,13 @@ impl Rt {
                 metadata.citations = v.citations;
             }
             return Ok(V::Certain(metadata));
+        }
+        if let V::Certain(sample) = &v {
+            if !matches!(name, "keys" | "values" | "size") {
+                if let Some(field) = sample.fields.get(name) {
+                    return Ok(V::Certain(field.clone()));
+                }
+            }
         }
         let n = name.to_owned();
         self.lift(vec![v], move |data| {
@@ -1142,6 +1184,26 @@ impl Rt {
     }
     pub fn call(&mut self, scope: Scope, name: &str, values: Vec<V>) -> Res<V> {
         match name {
+            "recordOf" => return self.record(scope, values),
+            "prior" if values.len() == 2 => {
+                let options = self.force(&values[0], scope)?;
+                let scores = self.force(&values[1], scope)?;
+                return self.lift(vec![V::Certain(options), V::Certain(scores)], |xs| {
+                    Ok(json!({"hypotheses":xs[0], "probabilities":xs[1]}))
+                });
+            }
+            "revise" | "history" => return self.belief_call(scope, name, &values),
+            "perspective" if values.is_empty() => return Ok(definite(json!(self.perspective))),
+            "input" if values.is_empty() => return Ok(definite(J::Null)),
+            "emit" if self.worker => return fail("AsyncError", "emit is unavailable inside async"),
+            "emit" if values.len() == 1 => {
+                let value = self.force(&values[0], scope)?;
+                println!("{}", beliefs::entry(&value));
+                return Ok(definite(J::Null));
+            }
+            "input" | "emit" | "perspective" | "prior" => {
+                return fail("TypeError", "invalid intrinsic invocation")
+            }
             "sample" => {
                 if values.len() != 1 {
                     return fail("TypeError", "sample(value) takes exactly one argument");
@@ -1260,13 +1322,53 @@ impl Rt {
         self.lift(values, |data| Ok(J::Array(data)))
     }
     pub fn index(&mut self, receiver: V, index: V) -> Res<V> {
-        self.lift(vec![receiver, index], |data| {
-            indexed(&data[0], &data[1], false)
+        self.index_data(receiver, index, false)
+    }
+    fn index_data(&mut self, receiver: V, index: V, nullable: bool) -> Res<V> {
+        if matches!(&receiver, V::Certain(sample) if !sample.fields.is_empty()) {
+            let V::Certain(sample) = receiver else {
+                unreachable!()
+            };
+            let lazy = matches!(index, V::Maybe(_));
+            let project = move |rt: &mut Rt, scope| {
+                let key = rt.force(&index, scope)?;
+                let data = indexed(&sample.data, &key.data, nullable)?;
+                let field = sample.fields.get(&display(&key.data)).unwrap_or(&sample);
+                if key.plain_key() && field.data == data {
+                    return Ok(field.clone());
+                }
+                let v = rt.lift(
+                    vec![V::Certain(field.clone()), V::Certain(key)],
+                    move |_| Ok(data.clone()),
+                )?;
+                rt.force(&v, scope)
+            };
+            return if lazy {
+                Ok(maybe(project, false))
+            } else {
+                Ok(V::Certain(project(self, 0)?))
+            };
+        }
+        self.lift(vec![receiver, index], move |data| {
+            indexed(&data[0], &data[1], nullable)
         })
     }
     pub fn method(&mut self, receiver: V, name: &str, mut values: Vec<V>) -> Res<V> {
         if let V::Instance(_, object) = receiver {
             return self.invoke(self.member(object, name)?, values);
+        }
+        if let V::Certain(s) = &receiver {
+            if !s.fields.is_empty() && s.data.is_array() {
+                let key = match (name, values.len()) {
+                    ("get" | "getOrNull", 1) => Some(values.remove(0)),
+                    ("first", 0) => Some(definite(json!(0))),
+                    ("last", 0) => Some(definite(json!(s.fields.len() - 1))),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    return self.index_data(receiver, key, name == "getOrNull");
+                }
+            }
         }
         let n = name.to_owned();
         values.insert(0, receiver);
@@ -1989,6 +2091,7 @@ fn validate(answer: J, lines: usize, options: Option<&J>) -> Res<Sample> {
             return fail("OracleError", "decision scores must align with options and contain finite numbers between 0 and 1");
         }
         return Ok(Sample {
+            fields: BTreeMap::new(),
             data,
             confidence,
             gate_confidence: confidence,
@@ -2083,6 +2186,7 @@ fn validate(answer: J, lines: usize, options: Option<&J>) -> Res<Sample> {
         );
     }
     Ok(Sample {
+        fields: BTreeMap::new(),
         data,
         confidence,
         gate_confidence: confidence,

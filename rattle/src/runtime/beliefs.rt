@@ -1,0 +1,190 @@
+//! A belief is a lazy cell per declaration site and dynamic perspective.
+//! The store only holds snapshots, never references into a turn's lexical arena.
+use super::*;
+use crate::bayes::Distribution;
+use std::collections::BTreeMap;
+
+pub(super) type Key = (String, Id);
+
+pub(super) struct Belief {
+    current: Rc<Sample>,
+    distribution: Option<Distribution>,
+}
+
+fn invalid(message: &str) -> Fault {
+    Fault::new("BayesianUpdateException", message)
+}
+
+fn numbers(value: &J) -> Res<Vec<f64>> {
+    let bad = || invalid("expected a list of probabilities");
+    value
+        .list()
+        .map_err(|_| bad())?
+        .iter()
+        .map(|x| x.number().map_err(|_| bad()))
+        .collect()
+}
+
+fn hypotheses(options: &J, typ: &Type) -> Res<()> {
+    for option in options.list()? {
+        types::check(option, typ)?;
+    }
+    Ok(())
+}
+
+fn posterior(options: &J, scores: &[f64], observation: &Sample) -> Res<Sample> {
+    if observation.confidence != 1.0 {
+        return Err(invalid("Bayesian inputs must be certain"));
+    }
+    let xs = options
+        .list()
+        .map_err(|_| invalid("expected a list of hypotheses"))?;
+    if xs.len() != scores.len() || xs.len() < 2 {
+        return Err(invalid("expected one prior probability per hypothesis"));
+    }
+    let mut best = 0;
+    for (i, x) in xs.iter().enumerate() {
+        if xs[..i].contains(x) {
+            return Err(invalid("hypotheses must be distinct"));
+        }
+        if scores[i] > scores[best] {
+            best = i;
+        }
+    }
+    let mut s = Sample::plain(xs[best].clone());
+    s.confidence = scores[best];
+    s.gate = s.confidence;
+    s.citations = observation.citations.clone();
+    s.decision = object!("kind" => text("bayes"), "options" => options.clone(),
+        "selected" => s.data.clone(), "input" => observation.data.clone(),
+        "scores" => J::List(scores.iter().map(|p| J::Float(*p)).collect()));
+    Ok(s)
+}
+
+pub(super) fn entry(s: &Sample) -> J {
+    let mut result = object!("value" => s.data.clone(), "confidence" => J::Float(s.confidence),
+            "decision" => s.decision.clone(), "citations" => J::List(s.citations.clone()));
+    if !s.fields.is_empty() && matches!(s.data, J::Map(_)) {
+        let fields = s.fields.iter().map(|(k, v)| (k.clone(), entry(v))).collect();
+        if let J::Map(m) = &mut result {
+            m.insert("fields".into(), J::Map(fields));
+        }
+    }
+    result
+}
+
+impl Runtime {
+    pub(super) fn initial(
+        &mut self,
+        lexical: Scope,
+        id: Id,
+        typ: &Type,
+        line: usize,
+        reader: Scope,
+    ) -> Res<Rc<Sample>> {
+        let key = (self.perspective.clone(), id);
+        if let Some(b) = self.beliefs.get(&key) {
+            return Ok(b.last().unwrap().current.clone());
+        }
+        let v = self.eval(id, lexical)?;
+        let seed = self.force(&v, reader)?;
+        let (first, distribution) = if let Some(xs) = seed.data.get("hypotheses") {
+            let scores = numbers(&seed.data.field("probabilities"))?;
+            let weights = Distribution::new(&scores).map_err(invalid)?;
+            let s = posterior(xs, &scores, &seed)?;
+            hypotheses(xs, typ)?;
+            (s, Some(weights))
+        } else {
+            types::check(&seed.data, &Type::named("DecisionInput"))?;
+            hypotheses(&seed.data.field("options"), typ)?;
+            (self.oracles.read("definitely", &seed, typ, line)?, None)
+        };
+        let current = Rc::new(first);
+        let b = Belief {
+            current: current.clone(),
+            distribution,
+        };
+        self.beliefs.insert(key, vec![b]);
+        Ok(current)
+    }
+
+    pub(super) fn belief_call(&mut self, name: &str, args: &[Value], scope: Scope) -> Res<Value> {
+        if self.worker {
+            return Err(Fault::new("AsyncError", "freeze a belief before async"));
+        }
+        let expected = if name == "history" { 1 } else { 2 };
+        if args.len() != expected {
+            return Err(Fault::ty("expected history(belief) or revise(belief, evidence)"));
+        }
+        let Value::Lazy(index) = &args[0] else {
+            return Err(Fault::ty("expected a belief, not a snapshot"));
+        };
+        let Recipe::Read(mode, _, id, typ, line) = self.lazy[*index].recipe.clone() else {
+            return Err(Fault::ty("expected a belief"));
+        };
+        if mode != "belief" {
+            return Err(Fault::ty("expected a belief"));
+        }
+        let key = (self.perspective.clone(), id);
+        let previous = self.force(&args[0], scope)?;
+        if name == "history" {
+            let readings = &self.beliefs[&key];
+            let data = J::List(readings.iter().map(|r| entry(&r.current)).collect());
+            let inputs: Vec<_> = readings.iter().rev().map(|r| r.current.as_ref()).collect();
+            let mut s = Sample::derived(data, &inputs, None);
+            for (i, r) in readings.iter().enumerate() {
+                let mut item = r.current.as_ref().clone();
+                item.data = entry(&item);
+                s.fields.insert(i.to_string(), item);
+            }
+            return Ok(Value::Ready(Rc::new(s)));
+        }
+        let observation = self.force(&args[1], scope)?;
+        let options = previous.decision.field("options");
+        let (next, distribution) = match &self.beliefs[&key].last().unwrap().distribution {
+            Some(weights) => {
+                let (weights, scores) = weights.update(&numbers(&observation.data)?).map_err(invalid)?;
+                let mut s = posterior(&options, &scores, &observation)?;
+                for n in &previous.citations {
+                    if !s.citations.contains(n) {
+                        s.citations.push(n.clone());
+                    }
+                }
+                (s, Some(weights))
+            }
+            None => {
+                // A new reading replaces the context. The old guess is not evidence.
+                let question = previous.decision.field("input").field("question");
+                let input = object!("question" => question,"options" => options,"context" => observation.data.clone());
+                let seed = Sample::derived(input, &[&observation], None);
+                (self.oracles.read("definitely", &seed, &typ, line)?, None)
+            }
+        };
+        // Commit only after every check and any external request succeeded.
+        let readings = self.beliefs.get_mut(&key).unwrap();
+        let current = Rc::new(next);
+        readings.push(Belief {
+            current: current.clone(),
+            distribution,
+        });
+        Ok(Value::Ready(current))
+    }
+
+    pub(super) fn record(&mut self, args: &[Value], scope: Scope) -> Res<Value> {
+        let mut fields = BTreeMap::new();
+        let mut data = BTreeMap::new();
+        for pair in args.chunks(2) {
+            let key = self.force(&pair[0], scope)?;
+            let k = key.data.string()?.to_string();
+            if !key.plain_key() || data.contains_key(&k) {
+                return Err(Fault::ty("record keys must be distinct, certain strings"));
+            }
+            let value = self.force(&pair[1], scope)?;
+            data.insert(k.clone(), value.data.clone());
+            fields.insert(k, value.as_ref().clone());
+        }
+        let mut result = Sample::derived(J::Map(data), &fields.values().collect::<Vec<_>>(), None);
+        result.fields = fields;
+        Ok(Value::Ready(Rc::new(result)))
+    }
+}
